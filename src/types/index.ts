@@ -1,0 +1,141 @@
+// Domain types (brief §7.1). Records are camera-agnostic: no pixels or screen coordinates.
+
+export type StartType = 'blocks' | 'standing' | 'flying';
+export type Confidence = 'high' | 'medium' | 'low';
+export type CameraMode = 'tripod' | 'pan' | 'fallback';
+export type CameraPosition = 'nearStart' | 'middle' | 'nearFinish';
+
+export interface EventKey {
+  distanceM: number;
+  startType: StartType;
+}
+
+export interface Athlete {
+  id: string;
+  name: string;
+  /** Required for ghost scaling. Default 1.75 m, flagged until set (heightSet = false). */
+  heightM: number;
+  heightSet: boolean;
+  group?: string;
+  notes?: string;
+  isDemo?: boolean;
+  updatedAt: number;
+}
+
+export interface CurvePoint {
+  t: number;
+  d: number;
+  v: number;
+}
+
+export interface SprintModelParams {
+  vmax: number;
+  tau: number;
+  c: number;
+  /** Flying start only: entry speed at t = 0. */
+  vEntry?: number;
+}
+
+export type RunMethod = 'tracked' | 'model-from-total';
+
+export interface Run {
+  id: string;
+  athleteId: string;
+  event: EventKey;
+  recordedAt: number;
+  totalTimeS: number;
+  uncertaintyS: number;
+  confidence: Confidence;
+  /** 100 Hz, camera-agnostic. */
+  curve: CurvePoint[];
+  model: SprintModelParams;
+  anchors: { distanceM: number; tS: number }[];
+  /** How the curve was obtained. 'model-from-total' curves are labelled "model est." everywhere. */
+  method: RunMethod;
+  source: {
+    fileName: string;
+    fingerprint: string;
+    captureFps: number;
+    slowMoFactor: number;
+    cameraMode: CameraMode;
+  };
+  tags: string[];
+  windMps?: number;
+  notes?: string;
+  isDemo?: boolean;
+  schemaVersion: number;
+  updatedAt: number;
+}
+
+export interface PersonalRecord {
+  /** `${athleteId}|${distanceM}|${startType}` */
+  key: string;
+  athleteId: string;
+  event: EventKey;
+  runId: string;
+  approvedAt: number;
+  previousRunIds: string[];
+  isDemo?: boolean;
+  updatedAt: number;
+}
+
+export function eventLabel(e: EventKey): string {
+  const d = Number.isInteger(e.distanceM) ? `${e.distanceM}` : e.distanceM.toFixed(1);
+  return e.startType === 'flying' ? `${d} m fly` : `${d} m ${e.startType === 'blocks' ? 'blocks' : 'standing'}`;
+}
+
+export function prKey(athleteId: string, e: EventKey): string {
+  return `${athleteId}|${e.distanceM}|${e.startType}`;
+}
+
+// ---------- Per-clip analysis draft (screen coordinates are allowed here: it is not a record) ----------
+
+export interface VideoFingerprint {
+  /** Stable id: `${name}|${size}|${durationMs}|${sha256(first MB)}` */
+  id: string;
+  name: string;
+  size: number;
+  durationS: number;
+  headHash: string;
+}
+
+/** A calibration line: a segment drawn along a painted line across the runner's lane, in video pixels. */
+export interface CalibrationLine {
+  distanceM: number;
+  near: { x: number; y: number };
+  far: { x: number; y: number };
+}
+
+export interface RunnerDraft {
+  id: string;
+  athleteId: string | null;
+  /** Frame indices of the start and finish marks. */
+  startFrame: number | null;
+  finishFrame: number | null;
+  /** If true, the start/finish marks are tracker/demo suggestions not yet confirmed by the coach. */
+  suggested?: boolean;
+  savedRunId?: string;
+}
+
+export interface ClipSetup {
+  event: EventKey;
+  slowMoFactor: number;
+  /** Capture frame rate in real time (= file fps × slowMoFactor). */
+  captureFps: number;
+  cameraPosition: CameraPosition;
+  slowMoAnswered: boolean;
+}
+
+export interface AnalysisDraft {
+  fingerprint: string;
+  fileName: string;
+  setup: ClipSetup;
+  runners: RunnerDraft[];
+  calibration: CalibrationLine[];
+  step: AnalysisStep;
+  updatedAt: number;
+}
+
+export type AnalysisStep = 'setup' | 'mark' | 'results';
+
+export const SCHEMA_VERSION = 1;
