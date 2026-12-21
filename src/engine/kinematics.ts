@@ -107,7 +107,7 @@ export function savitzkyGolay(ys: readonly number[], window: number, order: numb
     return ys.map((_, i) => (i === 0 ? ys[1] - ys[0] : ys[i] - ys[i - 1]) / dt);
   }
   const half = (window - 1) >> 1;
-  const factorial = (k: number) => (k <= 1 ? 1 : k * factorial(k - 1));
+  const factorial = (k: number): number => (k <= 1 ? 1 : k * factorial(k - 1));
   // Coefficient cache for each offset of the evaluation point inside the window.
   const cache = new Map<number, number[]>();
   const coeffsFor = (pos: number): number[] => {
