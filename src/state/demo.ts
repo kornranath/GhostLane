@@ -63,13 +63,14 @@ export function demoDraft(variant: SyntheticVariantId, fps: SyntheticFps): Analy
       cameraKind: variant === 'tripod60' ? 'tripod' : 'pan',
       slowMoAnswered: true,
     },
-    runners: scene.runners.map((r) => ({
+    runners: scene.runners.map((r, i) => ({
       id: `demo-runner-${r.key}`,
       athleteId: demoAthleteIdForRunnerKey(r.key),
       startFrame: r.startFrame,
       finishFrame: r.finishFrame,
       anchors: [],
       suggested: true,
+      seed: { frame: r.startFrame, ...scene.truthAt(r.startFrame)[i].torso },
     })),
     calibration: scene.calibrationLines(),
     step: 'mark',

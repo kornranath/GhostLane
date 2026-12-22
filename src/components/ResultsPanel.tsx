@@ -5,6 +5,7 @@ import { mpsToKmh } from '../engine/kinematics';
 import { decimalsFor } from '../engine/timing';
 import type { PRComparison, RunnerResult } from '../state/analysis';
 import { Button, ConfidenceBadge, Section } from './ui';
+import { SpeedChart } from './SpeedChart';
 
 export interface RunnerResultView {
   index: number;
@@ -51,7 +52,7 @@ function RunnerBlock({ draft, v, onSave, busy }: { draft: AnalysisDraft; v: Runn
     );
   }
   const sd = Math.max(1, decimalsFor(r.uncertaintyS) - 1);
-  const label = r.method === 'model-from-total' ? 'model est.' : 'est.';
+  const label = r.method === 'model-from-total' ? 'model est.' : r.method === 'tracked' ? 'tracked' : 'est.';
   return (
     <Section title={`${name} · ${eventLabel(draft.setup.event)}`}>
       <div className="mb-1 flex items-baseline gap-2" data-testid={`result-time-${v.index}`}>
@@ -110,6 +111,12 @@ function RunnerBlock({ draft, v, onSave, busy }: { draft: AnalysisDraft; v: Runn
         />
       </div>
 
+      <SpeedChart
+        run={{ label: 'This run', curve: r.curve, color: '#F3F6FC' }}
+        pr={v.pr && v.pr.id !== v.savedRun?.id ? { label: 'PR', curve: v.pr.curve, color: '#00E5FF', dashed: true } : null}
+        estLabel={label}
+      />
+
       <div className="mb-1 flex items-center justify-between">
         <div className="micro">Splits</div>
         <ConfidenceBadge level={r.confidence} label={label} />
@@ -137,7 +144,9 @@ function RunnerBlock({ draft, v, onSave, busy }: { draft: AnalysisDraft; v: Runn
         </tbody>
       </table>
       <p className="mt-2 text-xs text-muted">
-        {r.method === 'model-from-total'
+        {r.method === 'tracked'
+          ? `Splits and speeds measured from the tracked torso (${r.tracked?.mapping === 'projective-lines' ? 'exact line map' : r.tracked?.mapping === 'runner-relative' ? 'runner-relative fallback' : 'camera model'}${r.tracked && r.tracked.distanceSigmaM > 0 ? `, distances ±${r.tracked.distanceSigmaM.toFixed(r.tracked.distanceSigmaM < 0.1 ? 2 : 1)} m` : ''}). Speed is smoothed over ~1 s; the first 1.5 s blends in a sprint model fitted to the measured distances.`
+          : r.method === 'model-from-total'
           ? `No tracking yet: splits and speeds come from a sprint model fitted to the total time, with τ = ${r.model.tau.toFixed(2)} s (${r.tauSource === 'history' ? 'from this athlete’s fitted runs' : 'default'}). Add an anchor to fit τ.`
           : `Splits from a sprint model fitted through the anchors (τ = ${r.model.tau.toFixed(2)} s).`}
       </p>

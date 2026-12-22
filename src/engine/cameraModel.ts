@@ -8,7 +8,7 @@
 //   z     = L · cos(φ − θ) / cos φ             depth along the optical axis (used for pixel heights)
 
 import type { CameraPosition } from '../types';
-import { bracket, levenbergMarquardt, median } from './numeric';
+import { bracket, levenbergMarquardt, median, solveLinear } from './numeric';
 
 export const DEFAULT_POSTURE_FACTOR = 0.9;
 export const DEFAULT_HFOV_DEG = 67;
@@ -93,13 +93,17 @@ export interface AnchorObservation extends ScreenObservation {
 
 export interface HeightObservation extends ScreenObservation {
   hPx: number;
+  /** Real time (s). When given, heights are aggregated over time windows rather than sample counts. */
+  t?: number;
 }
 
 export interface CameraSolveInput {
   f: number;
   cx: number;
   anchors: AnchorObservation[];
-  /** Upright frames only (exclude the drive phase). Aggregated by median over `heightWindow` frames. */
+  /** Upright frames only (exclude the drive phase). Aggregated by median over `heightWindowS` seconds of
+   *  real time (≈2 strides, so gait phase averages out) when observations carry `t`, else over
+   *  `heightWindow` samples. */
   heights: HeightObservation[];
   athleteHeightM: number;
   postureFactor?: number;
@@ -109,19 +113,28 @@ export interface CameraSolveInput {
   segmentStartM: number;
   segmentEndM: number;
   heightWindow?: number;
+  heightWindowS?: number;
 }
 
 export interface CameraSolveResult {
   cam: CameraParams;
+  /** Fitted upright box height ÷ standing height (free, with a weak prior at postureFactor). */
+  postureFactor: number;
   anchorRmsM: number;
   heightRmsRel: number;
   confidence: 'high' | 'medium' | 'low';
+  /** 1σ along-track uncertainty (m) of the mapped distance at a screen observation, from the solve's
+   *  parameter covariance (scaled up by the reduced χ² when the fit is worse than the assumed noise). */
+  sigmaS: (x: number, pan: number) => number;
 }
 
 const ANCHOR_SIGMA_M = 0.02;
 const HEIGHT_SIGMA_REL = 0.05;
 const K_PRIOR_SIGMA = 0.05;
 const S0_PRIOR_SIGMA_FRAC = 0.35;
+/** Weak prior on the posture factor (log space): ~6%. Height scale and camera distance are otherwise
+ *  confounded; letting the data fit the scale leaves L to the anchors and θ0 to the height shape. */
+const POSTURE_PRIOR_SIGMA_LOG = 0.06;
 
 export function s0Prior(pos: CameraPosition, startM: number, endM: number): number {
   const D = endM - startM;
@@ -129,6 +142,25 @@ export function s0Prior(pos: CameraPosition, startM: number, endM: number): numb
 }
 
 /** Median-aggregate height observations over windows of n consecutive frames. */
+export function aggregateHeightsByTime(obs: readonly HeightObservation[], windowS: number): HeightObservation[] {
+  const sorted = [...obs].sort((a, b) => a.t! - b.t!);
+  const out: HeightObservation[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    const t0 = sorted[i].t!;
+    let j = i;
+    while (j < sorted.length && sorted[j].t! < t0 + windowS) j++;
+    const w = sorted.slice(i, j);
+    if (w.length >= 3) {
+      const mid = w[w.length >> 1];
+      const hs = w.map((o) => o.hPx).sort((a, b) => a - b);
+      out.push({ pan: mid.pan, x: mid.x, t: mid.t, hPx: median(hs) });
+    }
+    i = j;
+  }
+  return out;
+}
+
 export function aggregateHeights(obs: readonly HeightObservation[], n: number): HeightObservation[] {
   if (n <= 1) return [...obs];
   const out: HeightObservation[] = [];
@@ -145,12 +177,52 @@ export function aggregateHeights(obs: readonly HeightObservation[], n: number): 
  * log height, window medians), k has a weak prior towards 1 (fixed in tripod mode), s0 a weak prior from
  * the coach's "where was the camera" answer.
  */
+/** Linearised uncertainty propagation: cov = (JᵀJ)⁻¹·max(1, χ²/dof), σ_g = √(∇gᵀ·cov·∇g). */
+function parameterSigma(residuals: (p: number[]) => number[], p: number[], fixed: boolean[], g: (p: number[], x: number, pan: number) => number): (x: number, pan: number) => number {
+  const free = p.map((_, i) => i).filter((i) => !fixed[i]);
+  const r0 = residuals(p);
+  const step = (i: number) => 1e-6 * Math.max(1, Math.abs(p[i]));
+  const J: number[][] = r0.map(() => new Array(free.length).fill(0));
+  free.forEach((pi, j) => {
+    const h = step(pi);
+    const pp = [...p];
+    const pm = [...p];
+    pp[pi] += h;
+    pm[pi] -= h;
+    const rp = residuals(pp);
+    const rm = residuals(pm);
+    for (let k = 0; k < r0.length; k++) J[k][j] = (rp[k] - rm[k]) / (2 * h);
+  });
+  const n = free.length;
+  const JtJ = Array.from({ length: n }, (_, a) => Array.from({ length: n }, (_, b) => J.reduce((acc, row) => acc + row[a] * row[b], 0)));
+  const dof = Math.max(1, r0.length - n);
+  const scale = Math.max(1, r0.reduce((acc, v) => acc + v * v, 0) / dof);
+  const cols = Array.from({ length: n }, (_, c) => solveLinear(JtJ.map((row) => [...row]), Array.from({ length: n }, (_, k) => (k === c ? 1 : 0))));
+  if (cols.some((c) => c === null)) return () => Infinity;
+  const cov = cols as number[][]; // symmetric: columns of the inverse are its rows
+  return (x, pan) => {
+    const grad = free.map((pi) => {
+      const h = step(pi);
+      const pp = [...p];
+      const pm = [...p];
+      pp[pi] += h;
+      pm[pi] -= h;
+      return (g(pp, x, pan) - g(pm, x, pan)) / (2 * h);
+    });
+    let v = 0;
+    for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) v += grad[a] * cov[a][b] * grad[b];
+    return Math.sqrt(Math.max(0, v * scale));
+  };
+}
+
 export function solveCamera(input: CameraSolveInput): CameraSolveResult {
   const { f, cx, anchors } = input;
   if (anchors.length < 2) throw new Error('solveCamera: need at least two anchors (start and finish)');
   const posture = input.postureFactor ?? DEFAULT_POSTURE_FACTOR;
   const H = input.athleteHeightM;
-  const heights = aggregateHeights(input.heights, input.heightWindow ?? 5);
+  const heights = input.heights.length && input.heights.every((h) => h.t !== undefined)
+    ? aggregateHeightsByTime(input.heights, input.heightWindowS ?? 0.45)
+    : aggregateHeights(input.heights, input.heightWindow ?? 5);
   const D = input.segmentEndM - input.segmentStartM;
   const s0p = s0Prior(input.cameraPosition, input.segmentStartM, input.segmentEndM);
   const tripod = input.mode === 'tripod';
@@ -162,22 +234,25 @@ export function solveCamera(input: CameraSolveInput): CameraSolveResult {
   const dir: 1 | -1 = b1 >= b0 ? 1 : -1;
 
   const makeCam = (p: number[]): CameraParams => ({ f, cx, L: p[0], s0: p[1], theta0: p[2], k: p[3], dir });
+  const logPf0 = Math.log(posture);
   const residuals = (p: number[]): number[] => {
     const cam = makeCam(p);
+    const pf = Math.exp(p[4]);
     const r: number[] = [];
     for (const a of anchors) r.push((sFromScreenX(cam, a.x, a.pan) - a.distanceM) / ANCHOR_SIGMA_M);
     for (const h of heights) {
       const s = sFromScreenX(cam, h.x, h.pan);
-      const pred = pixelHeightAtS(cam, s, h.pan, H, posture);
+      const pred = pixelHeightAtS(cam, s, h.pan, H, pf);
       r.push(pred > 0 && Number.isFinite(pred) ? Math.log(h.hPx / pred) / HEIGHT_SIGMA_REL : 1e3);
     }
     if (!tripod) r.push((cam.k - 1) / K_PRIOR_SIGMA);
     r.push((cam.s0 - s0p) / (S0_PRIOR_SIGMA_FRAC * Math.max(D, 1)));
+    r.push((p[4] - logPf0) / POSTURE_PRIOR_SIGMA_LOG);
     return r.map((v) => (Number.isFinite(v) ? v : 1e6));
   };
 
   // Coarse initialisation: grid over L and θ0; s0 from the first anchor.
-  let best: number[] = [20, s0p, 0, 1];
+  let best: number[] = [20, s0p, 0, 1, logPf0];
   let bestCost = Infinity;
   const a0 = sorted[0];
   for (let i = 0; i < 48; i++) {
@@ -187,7 +262,7 @@ export function solveCamera(input: CameraSolveInput): CameraSolveResult {
       const phi = th + a0.pan + Math.atan((a0.x - cx) / f);
       if (Math.abs(phi) > 1.45) continue;
       const s0 = a0.distanceM - dir * L * Math.tan(phi);
-      const p = [L, s0, th, 1];
+      const p = [L, s0, th, 1, logPf0];
       const c = residuals(p).reduce((s, v) => s + v * v, 0);
       if (c < bestCost) {
         bestCost = c;
@@ -196,21 +271,23 @@ export function solveCamera(input: CameraSolveInput): CameraSolveResult {
     }
   }
   const res = levenbergMarquardt(residuals, best, {
-    lower: [0.5, -1e4, -1.5, 0.5],
-    upper: [1e4, 1e4, 1.5, 1.5],
-    fixed: [false, false, false, tripod],
+    lower: [0.5, -1e4, -1.5, 0.5, Math.log(0.7)],
+    upper: [1e4, 1e4, 1.5, 1.5, Math.log(1.05)],
+    fixed: [false, false, false, tripod, heights.length < 3],
     maxIter: 300,
   });
   const cam = makeCam(res.params);
+  const pfFit = Math.exp(res.params[4]);
   const aRes = anchors.map((a) => sFromScreenX(cam, a.x, a.pan) - a.distanceM);
-  const hRes = heights.map((h) => Math.log(h.hPx / pixelHeightAtS(cam, sFromScreenX(cam, h.x, h.pan), h.pan, H, posture)));
+  const hRes = heights.map((h) => Math.log(h.hPx / pixelHeightAtS(cam, sFromScreenX(cam, h.x, h.pan), h.pan, H, pfFit)));
   const anchorRmsM = Math.sqrt(aRes.reduce((s, v) => s + v * v, 0) / Math.max(1, aRes.length));
   const heightRmsRel = hRes.length ? Math.sqrt(hRes.reduce((s, v) => s + v * v, 0) / hRes.length) : NaN;
   let confidence: CameraSolveResult['confidence'] = 'high';
   if (anchors.length < 3) confidence = 'medium';
   if (anchorRmsM > 0.1 || !(heightRmsRel < 0.08) || heights.length < 3) confidence = 'low';
   else if (anchorRmsM > 0.05 || heightRmsRel > 0.05) confidence = confidence === 'high' ? 'medium' : 'low';
-  return { cam, anchorRmsM, heightRmsRel, confidence };
+  const sigmaS = parameterSigma(residuals, res.params, [false, false, false, tripod, heights.length < 3], (p, x, pan) => sFromScreenX(makeCam(p), x, pan));
+  return { cam, postureFactor: pfFit, anchorRmsM, heightRmsRel, confidence, sigmaS };
 }
 
 // ---------------- 1D projective mapping (M2 tripod calibration) ----------------

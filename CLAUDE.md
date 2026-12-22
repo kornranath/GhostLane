@@ -11,32 +11,47 @@ differs from the brief, with the reason.
 | `npm run dev` | Vite dev server |
 | `npm test` | Vitest engine tests (`tests/engine`) |
 | `npm run build` | `tsc -b` (strict) + Vite production build. Must be zero errors. |
-| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against `npm run preview`. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
+| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against `npm run preview`, plus the footage project (Google Chrome) when `tests/fixtures/` has clips. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
 
 ## Architecture
 
 ```
 src/
-  types/        domain types (Athlete, Run, PersonalRecord, EventKey, drafts)
+  types/        domain types (Athlete, Run, PersonalRecord, EventKey, drafts incl. seed + torso keyframes)
   engine/       pure TS, no DOM, sport-agnostic, fully unit-tested
     numeric.ts    shared helpers: bisection, interpolation, LM solver, median
     timing.ts     PTS table (+ edit list), VFR, slow-mo, uncertainty, decimals, sub-frame crossing
     kinematics.ts PCHIP, monotone enforcement, 100 Hz resample, Savitzky–Golay, splits, stats
     sprintModel.ts mono-exponential (+ fatigue, flying) models, LM fit, target solver, PR time-scaling
-    cameraModel.ts pan-camera model, LM solver, s↔screen projection, 1D projective map, runner-relative fallback
-    motion.ts     background pan estimation (block matching → angles → robust median)
+    cameraModel.ts pan-camera model, LM solver (+ per-clip posture factor, parameter covariance → distance σ),
+                  s↔screen projection, 1D projective map, runner-relative fallback
+    motion.ts     background pan estimation (block matching → angles → robust median; predicted search offset)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
+    tracker.ts    detection association (IoU + size + kit colour, seed-anchored colour, ambiguity skip)
+    sampling.ts   adaptive frame plan (≈18 Hz real time; every frame ±0.25 s around start/finish/anchors; 1 s margins)
+    keyframes.ts  tracked points + coach edits (manual / deleted) → PCHIP torso series
+    colour.ts     kit colour signature from RGBA pixels
+    trackingPipeline.ts provider-driven tracking run (detections + pan keyframe graph) → TrackingData; first-movement suggestion
+    measure.ts    TrackingData + lines + marks → distance map (projective / camera tripod / camera pan / runner-relative),
+                  events, curve, splits, confidence
+  vision/       vision.worker.ts (MediaPipe ObjectDetector + PoseLandmarker, GPU→CPU, tiles, per-person pose crops,
+                gray frames), visionClient (promise API), providers (video via worker; synthetic demo), protocol
   sources/      FrameSource interface; mp4Pts (incremental mp4box read); VideoFileSource (PTS table, rVFC
                 offset check, observed-timing fallback); syntheticScene (pure geometry + ground truth);
-                SyntheticSource (canvas renderer, virtual clock). Demo fingerprints carry DEMO_SCENE_VERSION.
-  storage/      IndexedDB via idb: schema v1, migrations hook, delete-athlete cascade, demo cleanup
-  render/       paceLineGeometry (pure: calibration lines → pace-line screen geometry); ghostRig (canvas:
-                pace line, calibration handles, loupe)
-  state/        analysis (pure: marks → time, ±, model curve, splits, PR comparison, Run record);
+                syntheticRender (DOM-free canvas drawing, also used in Node tests via @napi-rs/canvas);
+                syntheticDetections (true boxes + detector-like noise); SyntheticSource (virtual clock).
+                Demo fingerprints carry DEMO_SCENE_VERSION.
+  storage/      IndexedDB via idb: schema v2 (v2 adds `tracks`: per-clip tracking cache), migrations,
+                delete-athlete cascade (runs, PRs, tracks, seeds/keyframes), demo cleanup
+  render/       paceLineGeometry (pure); ghostRig (canvas: pace line, calibration handles, loupe, tracking overlay)
+  state/        analysis (pure: marks → time, ±, model curve; tracked results via measure; PR comparison; Run record);
                 demo (seed squad + PRs, demo drafts); useSquad (IndexedDB-backed squad hook)
-  components/   UI: VideoStage (zoom/pan/handles/loupe), Transport, AnalysePanel, GhostPanel, ResultsPanel,
-                SquadDialog, FilmingGuide, ui primitives. App.tsx orchestrates session state + keyboard.
-tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied footage (M3)
+  components/   UI: VideoStage (zoom/pan/handles/loupe/seed tap/torso edit), Transport, AnalysePanel, TrackPanel,
+                LinesEditor, GhostPanel, ResultsPanel, SpeedChart, SquadDialog, FilmingGuide, ui primitives.
+                App.tsx orchestrates session state, tracking runs + keyboard.
+scripts/        copy-mediapipe-wasm.mjs (predev/prebuild: node_modules → public/mediapipe/wasm, git-ignored)
+public/models/  efficientdet_lite0.tflite, pose_landmarker_lite.task (bundled; see README there)
+tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied footage (git-ignored)
 ```
 
 ## Invariants (from brief §2–§3; never break these)
@@ -73,13 +88,17 @@ tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied foo
 - **Pixel height uses optical-axis depth, not range** (see Deviations): `z = L·cos(φ − θ)/cos φ`,
   `hPx = f·H·postureFactor / z`.
 
-## Known modelling gaps (to handle in M3)
+## Known modelling gaps
 
 - **Camera tilt moves screen x.** The brief's model is yaw-only. A camera tilted down by p sees a point at
-  height Z with `x = cx + f·xc / (zc·cos p + (h_cam − Z)·sin p)`: about 0.5% at the frame edge for a camera
-  4 m up tilted 4°. M3 projection should include the estimated `pitch(t)` (and a camera-height estimate).
+  height Z with `x = cx + f·xc / (zc·cos p + (h_cam − Z)·sin p)`. M3 estimates pitch per keyframe but the
+  projection does not use it: measured on the pan demo (1.6 m camera, p ≈ 0.06) the effect on the torso
+  point is ~0.15%, below the other error sources. Revisit if real footage from high stands shows bias.
 - **Runner-relative fallback on a following pan** under-measures distance (runner stays centred); the anchor
-  rescale then carries the result. Confidence must be low in that case.
+  rescale then carries the result. Confidence is capped (medium with ≥3 lines, else low).
+- **Pan with start and finish lines only:** the camera distance then rests on box heights, which swing
+  ±7% with the stride. Totals stay within a frame, but distances carry ±~1 m (1σ, reported) and the run is
+  labelled low confidence. Each extra visible mark fixes it (pan demo with 30/60 m marks: ±0.02 m).
 
 ## Design tokens
 
@@ -116,12 +135,37 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 8. **Gap signs:** both gaps follow the brief's definitions, so both are negative when the runner is ahead
    (F1-style deltas). The brief's radar example "+1.85 m (−0.21 s)" mixes signs and contradicts them.
 9. **Clip setup asks Tripod / Panning** (M2 needs it to know whether calibration lines stay put). M3
-   will detect it from the pan estimate.
+   detects a still camera from the pan estimate even when "Panning" was chosen (then treats it as a
+   tripod); a "Tripod" answer is trusted.
+10. **M3 panning target is run with the lines visible in the clip** (start, 30 m, 60 m, finish), which is the
+   workflow the camera model is built for. With start and finish only, total time still meets the target
+   but 10 m splits ranged 0.03–0.18 s across tiny changes in height aggregation. Rather than tune until a
+   test passes, the solver now propagates its parameter covariance into a reported distance ± and the run
+   is labelled low confidence (tested).
+11. **Posture factor is fitted per clip** (weak 6% prior around 0.9) instead of fixed: upright box height
+   ÷ standing height varies with detector and stride, and a fixed value biased the camera distance by ~4%.
+12. **Velocity smoothing:** Savitzky–Golay order 2 over 1.0 s (order 3 / 0.5 s inflated peak speed by
+   4–7% from tracking noise). In the first 1.5 s of block/standing starts the speed blends from the sprint
+   model fitted to the measured distances (v = 0 at t = 0); distances are never altered except a
+   cm-level linear nudge so d(T) = D.
+13. **Frame-marked events in measurement** use the midpoint of the frame interval before the first frame
+   showing the event (unbiased when mixing with a sub-frame finish crossing). The ± stays one capture frame
+   per mark.
+14. **Demo tracking uses a detector stand-in** (true boxes with 1 px noise, 6% dropouts, 4% false
+   positives) because MediaPipe does not detect drawn figures. Pan estimation on the demo is real (from
+   rendered pixels). Real-footage detection is covered by the fixture test.
+15. **Detection on small runners:** full frame + 6 overlapping tiles for frames ≥ 900 px wide, NMS-merged;
+   pose runs on a crop around each person (MediaPipe's full-frame pose misses 40 px people).
+16. **Ghost on panning clips moves to M4** (it needs the camera model in the renderer); gaps already work.
 
 ## Testing notes
 
 - Engine + analysis + mp4 parsing: `tests/engine/*.test.ts` (Vitest, Node). `mp4Pts.test.ts` builds a
   phone-shaped MP4 by hand (moov at end, VFR, ctts, elst) because there is no ffmpeg here.
-- Playwright Chromium has no H.264 decoder, so e2e tests use the synthetic demo only. Real-file decoding
-  must be checked on real devices.
+- Playwright Chromium has no H.264 decoder, so the desktop/mobile e2e projects use the synthetic demo only.
+  The `footage` project runs `tests/e2e/fixture.spec.ts` in installed Google Chrome against a second dev
+  server (port 5198, own Vite cache) started only when `tests/fixtures/` has a clip; it skips with a reason
+  when footage or models are missing.
+- M3 accuracy targets: `tests/engine/m3Accuracy.test.ts` renders real frames with @napi-rs/canvas for pan
+  estimation (~30 s). Do not loosen its bounds; report instead.
 - `.claude/launch.json` runs the dev server on port 5199 for the in-app browser.

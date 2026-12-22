@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import type { FrameSource } from '../sources/FrameSource';
 import type { CalibrationLine } from '../types';
 import type { PaceLineGeometry } from '../render/paceLineGeometry';
-import { drawCalibration, drawLoupe, drawPaceLine, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type ViewTransform } from '../render/ghostRig';
+import { drawCalibration, drawLoupe, drawPaceLine, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
 
 export interface StageOverlay {
   geometry: PaceLineGeometry | null;
@@ -14,6 +14,10 @@ export interface StageOverlay {
   showCalibration: boolean;
   /** Index of the calibration line being placed (next tap places its near point), or null. */
   placing: number | null;
+  /** Tracking boxes and torso keyframes (M3), or null. */
+  track?: TrackDraw | null;
+  /** Next tap picks the runner to track. */
+  seeding?: boolean;
 }
 
 interface Props {
@@ -21,16 +25,21 @@ interface Props {
   overlay: StageOverlay;
   onCalibrationChange: (lines: CalibrationLine[]) => void;
   onPlaced: () => void;
+  onSeed?: (p: { x: number; y: number }) => void;
+  /** Torso keyframe set by tap or drag at the current frame (keyframe edit mode). */
+  onTorso?: (p: { x: number; y: number }) => void;
   children?: ReactNode;
 }
 
 type Drag =
   | { kind: 'handle'; line: number; end: 'near' | 'far'; pointerId: number }
   | { kind: 'place'; pointerId: number }
+  | { kind: 'seed'; pointerId: number }
+  | { kind: 'torso'; pointerId: number }
   | { kind: 'pan'; pointerId: number; startX: number; startY: number; panX: number; panY: number }
   | null;
 
-export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, children }: Props) {
+export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onSeed, onTorso, children }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -112,6 +121,7 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, chi
     const ov = overlayRef.current;
     const v = viewRef.current;
     if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry, p);
+    if (ov.track) drawTracking(ctx, v, ov.track);
     if (ov.showCalibration) drawCalibration(ctx, v, ov.calibration, null);
     if (loupeRef.current) drawLoupe(ctx, source.element, v, loupeRef.current);
   }, [source]);
@@ -164,6 +174,16 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, chi
       setLoupeAt(clampVideo(toVideo(view, p)));
       return;
     }
+    if (overlay.seeding) {
+      drag.current = { kind: 'seed', pointerId: e.pointerId };
+      setLoupeAt(clampVideo(toVideo(view, p)));
+      return;
+    }
+    if (overlay.track?.editable) {
+      drag.current = { kind: 'torso', pointerId: e.pointerId };
+      setLoupeAt(clampVideo(toVideo(view, p)));
+      return;
+    }
     const h = hitHandle(p);
     if (h) {
       drag.current = { kind: 'handle', line: h.line, end: h.end, pointerId: e.pointerId };
@@ -187,7 +207,7 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, chi
     const dr = drag.current;
     if (!dr || dr.pointerId !== e.pointerId) return;
     if (dr.kind === 'pan') setPan({ x: dr.panX + p.x - dr.startX, y: dr.panY + p.y - dr.startY });
-    else if (dr.kind === 'place') setLoupeAt(clampVideo(toVideo(view, p)));
+    else if (dr.kind === 'place' || dr.kind === 'seed' || dr.kind === 'torso') setLoupeAt(clampVideo(toVideo(view, p)));
     else if (dr.kind === 'handle') {
       const v = clampVideo(toVideo(view, p));
       const lines = overlay.calibration.map((l, i) => (i === dr.line ? { ...l, [dr.end]: v } : l));
@@ -209,7 +229,8 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, chi
         const lines = overlay.calibration.map((l, i) => (i === idx ? { ...l, near: v, far } : l));
         onCalibrationChange(lines);
         onPlaced();
-      }
+      } else if (dr.kind === 'seed') onSeed?.(clampVideo(toVideo(view, local(e))));
+      else if (dr.kind === 'torso') onTorso?.(clampVideo(toVideo(view, local(e))));
       drag.current = null;
       setLoupeAt(null);
     }
@@ -246,7 +267,7 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, chi
     <div
       ref={wrapRef}
       className="absolute inset-0 touch-none select-none overflow-hidden"
-      style={{ cursor: overlay.placing !== null ? 'crosshair' : zoom > 1 ? 'grab' : 'default' }}
+      style={{ cursor: overlay.placing !== null || overlay.seeding || overlay.track?.editable ? 'crosshair' : zoom > 1 ? 'grab' : 'default' }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}

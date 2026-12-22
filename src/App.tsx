@@ -6,13 +6,19 @@ import type { FrameSource } from './sources/FrameSource';
 import { VideoFileSource } from './sources/VideoFileSource';
 import { SyntheticSource } from './sources/SyntheticSource';
 import type { SyntheticFps, SyntheticVariantId } from './sources/syntheticScene';
-import { getDraft, putRun, approvePR, saveDraft, uuid, hasDemoData } from './storage/db';
+import { getDraft, putRun, approvePR, saveDraft, uuid, hasDemoData, getTrack, putTrack, deleteTrack } from './storage/db';
+import { runTracking, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
+import { buildTorsoSeries, mergeKeyframes } from './engine/keyframes';
+import { focalFromHfov } from './engine/cameraModel';
+import { VisionClient } from './vision/visionClient';
+import { grayDownscaleFor, syntheticProvider, videoProvider } from './vision/providers';
+import { TrackPanel, type TrackProgress, type VisionStatus } from './components/TrackPanel';
 import { decimalsFor, detectSlowMo } from './engine/timing';
 import { gapAt, ghostStateAt, formatGapDistance, formatGapTime, type Gap } from './engine/ghost';
-import { mpsToKmh } from './engine/kinematics';
+import { mpsToKmh, sampleCurve } from './engine/kinematics';
 import { modelV } from './engine/sprintModel';
 import { buildPaceLineGeometry } from './render/paceLineGeometry';
-import { buildRun, comparePR, computeRunnerResult, ghostFromRun, runnerDistanceAt } from './state/analysis';
+import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, ghostFromRun, runnerDistanceAt } from './state/analysis';
 import { ensureDemoDraft, seedDemoData } from './state/demo';
 import { useSquad } from './state/useSquad';
 import { VideoStage, type StageOverlay } from './components/VideoStage';
@@ -56,6 +62,15 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [anchorDist, setAnchorDist] = useState('30');
   const fileInput = useRef<HTMLInputElement>(null);
+  // Tracking (M3)
+  const [tracks, setTracks] = useState<Record<string, TrackingData>>({});
+  const [progress, setProgress] = useState<TrackProgress | null>(null);
+  const [trackError, setTrackError] = useState<string | null>(null);
+  const [vision, setVision] = useState<VisionStatus>({ kind: 'idle' });
+  const [seeding, setSeeding] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const abortRef = useRef<{ aborted: boolean } | null>(null);
+  const visionRef = useRef<VisionClient | null>(null);
 
   // ---------------- Source lifecycle ----------------
 
@@ -70,7 +85,33 @@ export default function App() {
     setPlacing(null);
     setGhostChoice('auto');
     setPlaying(false);
+    setSeeding(false);
+    setEditing(false);
+    setTrackError(null);
+    if (abortRef.current) abortRef.current.aborted = true;
+    setProgress(null);
+    setTracks({});
+    setVision(s.kind === 'synthetic' ? { kind: 'synthetic' } : visionRef.current ? { kind: 'ready', delegate: visionRef.current.delegate } : { kind: 'idle' });
   }, []);
+
+  // Cached tracking for this clip.
+  const draftKey = draft ? `${draft.fingerprint}|${draft.runners.map((r) => r.id).join(',')}` : '';
+  useEffect(() => {
+    if (!draft) return;
+    let cancelled = false;
+    void Promise.all(draft.runners.map(async (r) => [r.id, await getTrack(draft.fingerprint, r.id)] as const)).then((pairs) => {
+      if (cancelled) return;
+      const next: Record<string, TrackingData> = {};
+      for (const [id, t] of pairs) if (t) next[id] = t;
+      setTracks(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
+
+  useEffect(() => () => visionRef.current?.dispose(), []);
 
   useEffect(() => {
     if (!source) return;
@@ -195,15 +236,135 @@ export default function App() {
     [patchActive, frame],
   );
 
+  // ---------------- Tracking ----------------
+
+  const patchRunnerKeepSaved = useCallback(
+    (fn: (r: AnalysisDraft['runners'][number]) => AnalysisDraft['runners'][number]) =>
+      updateDraft((d) => ({ ...d, runners: d.runners.map((r, i) => (i === active ? { ...fn(r), savedRunId: undefined } : r)) })),
+    [updateDraft, active],
+  );
+
+  const onSeed = useCallback(
+    (p: { x: number; y: number }) => {
+      patchRunnerKeepSaved((r) => ({ ...r, seed: { frame, x: p.x, y: p.y } }));
+      setSeeding(false);
+    },
+    [patchRunnerKeepSaved, frame],
+  );
+
+  const onTorso = useCallback(
+    (p: { x: number; y: number }) =>
+      patchRunnerKeepSaved((r) => ({
+        ...r,
+        keyframes: [...(r.keyframes ?? []).filter((k) => k.frame !== frame), { frame, x: p.x, y: p.y }].sort((a, b) => a.frame - b.frame),
+        deletedFrames: (r.deletedFrames ?? []).filter((f) => f !== frame),
+      })),
+    [patchRunnerKeepSaved, frame],
+  );
+
+  const ensureVision = useCallback(async (): Promise<VisionClient> => {
+    if (visionRef.current) return visionRef.current;
+    setVision({ kind: 'loading' });
+    try {
+      const c = await VisionClient.create();
+      visionRef.current = c;
+      setVision({ kind: 'ready', delegate: c.delegate });
+      return c;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setVision({ kind: 'unavailable', message: `${message} You can still time the run and add anchors by hand.` });
+      throw e;
+    }
+  }, []);
+
+  const onTrack = useCallback(async () => {
+    if (!source || !draft) return;
+    const r = draft.runners[active];
+    if (!r?.seed || r.startFrame === null || r.finishFrame === null) return;
+    setTrackError(null);
+    setSeeding(false);
+    setEditing(false);
+    source.pause();
+    const signal = { aborted: false };
+    abortRef.current = signal;
+    const keepFrame = source.currentFrame();
+    setProgress({ done: 0, total: 1, label: 'Starting…' });
+    try {
+      let provider;
+      let label: string;
+      if (source instanceof SyntheticSource) {
+        provider = syntheticProvider(source.scene);
+        label = 'Tracking (demo)…';
+      } else {
+        setProgress({ done: 0, total: 1, label: 'Loading on-device models…' });
+        const client = await ensureVision();
+        provider = videoProvider(source, client);
+        label = `Tracking on ${client.delegate}…`;
+      }
+      const data = await runTracking({
+        pts: source.pts,
+        slowMo: draft.setup.slowMoFactor,
+        startFrame: r.startFrame,
+        finishFrame: r.finishFrame,
+        anchorFrames: r.anchors.map((a) => a.frame),
+        seed: r.seed,
+        provider,
+        fFull: focalFromHfov(source.width),
+        widthFull: source.width,
+        grayDownscale: grayDownscaleFor(source.width),
+        cameraKind: draft.setup.cameraKind,
+        startType: draft.setup.event.startType,
+        onProgress: (done, total) => setProgress({ done, total, label }),
+        signal,
+      });
+      if (data.points.length < 4) throw new Error('The runner could not be followed from the frame you picked. Pick them on a frame where they are clearly visible and not overlapping anyone.');
+      await putTrack(draft.fingerprint, r.id, data);
+      setTracks((t) => ({ ...t, [r.id]: data }));
+      patchRunnerKeepSaved((x) => x);
+    } catch (e) {
+      if (!(e instanceof TrackingCancelled) && !signal.aborted) setTrackError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (abortRef.current === signal) abortRef.current = null;
+      setProgress(null);
+      void source.seekToFrame(keepFrame);
+    }
+  }, [source, draft, active, ensureVision, patchRunnerKeepSaved]);
+
+  const onCancelTrack = useCallback(() => {
+    if (abortRef.current) abortRef.current.aborted = true;
+  }, []);
+
+  const onClearTrack = useCallback(async () => {
+    if (!draft) return;
+    const r = draft.runners[active];
+    if (!r) return;
+    await deleteTrack(draft.fingerprint, r.id);
+    setTracks((t) => {
+      const n = { ...t };
+      delete n[r.id];
+      return n;
+    });
+    setEditing(false);
+    patchRunnerKeepSaved((x) => ({ ...x, keyframes: undefined, deletedFrames: undefined }));
+  }, [draft, active, patchRunnerKeepSaved]);
+
   // ---------------- Derived: results ----------------
 
   const setup = draft?.setup;
   const results = useMemo(() => {
     if (!source || !draft) return [];
-    return draft.runners.map((r) =>
-      computeRunnerResult({ pts: source.pts, frameTime: (n) => source.frameTime(n), runner: r, setup: draft.setup, historyTaus: squad.historyTaus(r.athleteId) }),
-    );
-  }, [source, draft, squad]);
+    return draft.runners.map((r) => {
+      const base = { pts: source.pts, frameTime: (n: number) => source.frameTime(n), runner: r, setup: draft.setup, historyTaus: squad.historyTaus(r.athleteId) };
+      const tr = tracks[r.id];
+      if (tr) {
+        const athlete = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
+        const lines = draft.calibration.map((l) => ({ ...l, distanceM: l.role === 'start' ? 0 : l.role === 'finish' ? draft.setup.event.distanceM : l.distanceM }));
+        const tracked = computeTrackedResult({ ...base, tracking: tr, calibration: lines, athleteHeightM: athlete?.heightM ?? 1.75, width: source.width });
+        if (tracked) return tracked;
+      }
+      return computeRunnerResult(base);
+    });
+  }, [source, draft, squad, tracks]);
 
   const views: RunnerResultView[] = useMemo(() => {
     if (!draft) return [];
@@ -290,13 +451,44 @@ export default function App() {
 
   const ghostNotice = (() => {
     if (!draft) return null;
-    if (draft.setup.cameraKind === 'pan') return 'On panning clips the ghost overlay needs tracking (Milestone 3). Gaps still show in the HUD.';
+    if (draft.setup.cameraKind === 'pan') return 'On panning clips the ghost is drawn in Milestone 4 (it needs the camera model in the renderer). Gaps still show in the HUD.';
     if (!ghost) return ghostOptions.length ? 'No ghost selected.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first.`;
     if (activeRunner?.startFrame == null) return 'Mark the runner’s start so the ghost can sync to t = 0.';
     if (!geometry) return 'Place the start and finish lines below to draw the ghost on the video.';
     if (!activeResult) return 'Mark the finish to see the live gap (model est.).';
     return null;
   })();
+
+  // Tracking overlay: the active runner's torso path (merged with edits) and boxes at this frame.
+  const activeTrack = activeRunner ? tracks[activeRunner.id] ?? null : null;
+  const trackDraw = useMemo(() => {
+    if (!source || !draft) return null;
+    const boxes = draft.runners.flatMap((r, i) => {
+      const tr = tracks[r.id];
+      // Nearest tracked sample within 3 frames (tracking samples ~18 Hz between events).
+      let pt = null as TrackingData['points'][number] | null;
+      for (const q of tr?.points ?? []) if (Math.abs(q.frame - frame) <= 3 && (!pt || Math.abs(q.frame - frame) < Math.abs(pt.frame - frame))) pt = q;
+      if (!pt || (r.deletedFrames ?? []).includes(pt.frame)) return [];
+      const a = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
+      return [{ box: pt.box, color: i === active ? '#00E5FF' : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
+    });
+    if (!activeTrack || !activeRunner) return boxes.length ? { boxes, path: [], current: null, editable: false } : null;
+    const merged = mergeKeyframes(activeTrack.points, { manual: activeRunner.keyframes ?? [], deleted: activeRunner.deletedFrames ?? [] }, (n) => source.frameTime(n));
+    const series = buildTorsoSeries(merged);
+    const tv = source.frameTime(frame);
+    const manualHere = (activeRunner.keyframes ?? []).some((k) => k.frame === frame);
+    const current = series && tv >= series.tMin && tv <= series.tMax ? { x: series.x(tv), y: series.y(tv), manual: manualHere } : null;
+    // On panning clips screen positions from other frames belong to other camera views: show neighbours only.
+    const near = draft.setup.cameraKind === 'pan' ? merged.filter((m) => Math.abs(m.t - tv) <= 0.25 * draft.setup.slowMoFactor) : merged;
+    return { boxes, path: near.map((m) => ({ x: m.x, y: m.y, manual: m.manual })), current, editable: editing };
+  }, [source, draft, tracks, frame, active, activeTrack, activeRunner, editing, squad]);
+  const hasPointHere = !!activeRunner && (!!activeTrack?.points.some((p) => p.frame === frame && !(activeRunner.deletedFrames ?? []).includes(frame)) || (activeRunner.keyframes ?? []).some((k) => k.frame === frame));
+  const onDeleteHere = () =>
+    patchRunnerKeepSaved((r) => ({
+      ...r,
+      keyframes: (r.keyframes ?? []).filter((k) => k.frame !== frame),
+      deletedFrames: activeTrack?.points.some((p) => p.frame === frame) ? [...new Set([...(r.deletedFrames ?? []), frame])] : r.deletedFrames,
+    }));
 
   const overlay: StageOverlay = {
     geometry,
@@ -307,6 +499,8 @@ export default function App() {
     calibration,
     showCalibration: tab === 'ghosts' || placing !== null,
     placing,
+    track: trackDraw,
+    seeding,
   };
 
   // ---------------- Keyboard ----------------
@@ -328,7 +522,11 @@ export default function App() {
         const d = Number(anchorDist);
         if (d > 0 && setup && d < setup.event.distanceM) addAnchor(d);
       } else if (e.key === 'g' || e.key === 'G') setGhostsOn((v) => !v);
-      else if (e.key === 'Escape') setPlacing(null);
+      else if (e.key === 'Escape') {
+        setPlacing(null);
+        setSeeding(false);
+        setEditing(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -344,7 +542,12 @@ export default function App() {
     if (activeResult && tReal >= activeResult.totalTimeS) return { text: activeResult.formatted.value, tag: 'FINISH' };
     return { text: tReal.toFixed(clockDec), tag: 'RUNNING' };
   })();
-  const liveSpeed = activeResult && tReal !== null && tReal >= 0 && tReal <= activeResult.totalTimeS && setup ? modelV(activeResult.model, setup.event.startType, tReal) : null;
+  const liveSpeed =
+    activeResult && tReal !== null && tReal >= 0 && tReal <= activeResult.totalTimeS && setup
+      ? activeResult.method === 'tracked'
+        ? sampleCurve(activeResult.curve, tReal).v
+        : modelV(activeResult.model, setup.event.startType, tReal)
+      : null;
 
   const markers = activeRunner
     ? [
@@ -416,8 +619,20 @@ export default function App() {
               <VideoStage
                 source={source}
                 overlay={overlay}
-                onCalibrationChange={(lines) => updateDraft((d) => ({ ...d, calibration: lines.map((l, i) => ({ ...l, distanceM: d.calibration[i]?.distanceM ?? l.distanceM })) }))}
+                onCalibrationChange={(lines) =>
+                  updateDraft((d) => ({
+                    ...d,
+                    calibration: lines.map((l, i) => {
+                      const old = d.calibration[i];
+                      const moved = !old || old.near.x !== l.near.x || old.near.y !== l.near.y || old.far.x !== l.far.x || old.far.y !== l.far.y;
+                      // A line moved on a panning clip is positioned for the frame on screen.
+                      return { ...l, distanceM: old?.distanceM ?? l.distanceM, frame: moved ? frame : old?.frame };
+                    }),
+                  }))
+                }
                 onPlaced={() => setPlacing(null)}
+                onSeed={onSeed}
+                onTorso={onTorso}
               >
                 {hud && (
                   <>
@@ -430,7 +645,7 @@ export default function App() {
                     <div className="pointer-events-none absolute right-2 top-2 flex flex-col items-end gap-1">
                       {liveSpeed !== null && (
                         <div className="rounded-md bg-black/65 px-2.5 py-1 text-right">
-                          <div className="micro !text-[9.5px]">speed · model est.</div>
+                          <div className="micro !text-[9.5px]">speed · {activeResult?.method === 'tracked' ? 'tracked' : 'model est.'}</div>
                           <div className="num text-sm">
                             {liveSpeed.toFixed(1)} m/s <span className="text-muted">{mpsToKmh(liveSpeed).toFixed(0)} km/h</span>
                           </div>
@@ -444,6 +659,9 @@ export default function App() {
                       )}
                     </div>
                   </>
+                )}
+                {seeding && (
+                  <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full bg-ghost1 px-3 py-1 text-xs font-semibold text-bg">Tap the runner to track</div>
                 )}
                 {placing !== null && (
                   <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full bg-ghost1 px-3 py-1 text-xs font-semibold text-bg">
@@ -507,6 +725,52 @@ export default function App() {
                   anchorDist={anchorDist}
                   setAnchorDist={setAnchorDist}
                   openSquad={() => setModal('squad')}
+                />
+              )}
+              {tab === 'analyse' && (
+                <TrackPanel
+                  draft={draft}
+                  activeRunner={active}
+                  track={activeTrack}
+                  progress={progress}
+                  error={trackError}
+                  vision={vision}
+                  result={activeResult}
+                  frame={frame}
+                  formatFrame={formatFrame}
+                  seeding={seeding}
+                  setSeeding={(v) => {
+                    setSeeding(v);
+                    if (v) {
+                      setEditing(false);
+                      setPlacing(null);
+                    }
+                  }}
+                  editing={editing}
+                  setEditing={(v) => {
+                    setEditing(v);
+                    if (v) {
+                      setSeeding(false);
+                      setPlacing(null);
+                    }
+                  }}
+                  placing={placing}
+                  setPlacing={(i) => {
+                    setPlacing(i);
+                    if (i !== null) {
+                      setSeeding(false);
+                      setEditing(false);
+                    }
+                  }}
+                  updateDraft={updateDraft}
+                  onTrack={() => void onTrack()}
+                  onCancel={onCancelTrack}
+                  onClear={() => void onClearTrack()}
+                  onUseStart={(f) => patchActive((r) => ({ ...r, startFrame: f, suggested: false }))}
+                  onUseFinish={(f) => patchActive((r) => ({ ...r, finishFrame: f, suggested: false }))}
+                  onDeleteHere={onDeleteHere}
+                  onClearEdits={() => patchRunnerKeepSaved((r) => ({ ...r, keyframes: undefined, deletedFrames: undefined }))}
+                  hasPointHere={hasPointHere}
                 />
               )}
               {tab === 'ghosts' && (

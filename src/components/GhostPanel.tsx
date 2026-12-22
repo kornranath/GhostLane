@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { MapPin, RotateCcw } from 'lucide-react';
-import type { AnalysisDraft, CalibrationLine } from '../types';
+import { RotateCcw } from 'lucide-react';
+import type { AnalysisDraft } from '../types';
+import { LinesEditor } from './LinesEditor';
 import { Button, Field, Section, Segmented, inputCls } from './ui';
 
 export interface GhostOption {
@@ -28,32 +28,9 @@ interface Props {
   notice: string | null;
 }
 
-/** Calibration line slots: start, optional middle, finish. Placed lines live in draft.calibration. */
+/** Ghost choice, display options, and the line placement the pace line needs. */
 export function GhostPanel(p: Props) {
   const { draft } = p;
-  const D = draft.setup.event.distanceM;
-  const [midDist, setMidDist] = useState(String(Math.round(D / 2)));
-  const findLine = (role: CalibrationLine['role']) => draft.calibration.findIndex((l) => l.role === role);
-
-  const beginPlace = (role: CalibrationLine['role'], distanceM: number) => {
-    const existing = findLine(role);
-    const idx = existing >= 0 ? existing : draft.calibration.length;
-    p.updateDraft((d) => {
-      const lines = [...d.calibration];
-      const i = lines.findIndex((l) => l.role === role);
-      if (i >= 0) lines[i] = { ...lines[i], distanceM };
-      else lines.push({ role, distanceM, near: { x: NaN, y: NaN }, far: { x: NaN, y: NaN } });
-      return { ...d, calibration: lines };
-    });
-    p.setPlacing(idx);
-  };
-
-  const slots: { role: CalibrationLine['role']; label: string; distance: number }[] = [
-    { role: 'start', label: draft.setup.event.startType === 'flying' ? 'Fly line' : 'Start line', distance: 0 },
-    { role: 'mid', label: 'Middle line (optional, for perspective)', distance: Number(midDist) || D / 2 },
-    { role: 'finish', label: 'Finish line', distance: D },
-  ];
-
   return (
     <div>
       <Section title="Ghost">
@@ -98,7 +75,7 @@ export function GhostPanel(p: Props) {
       </Section>
 
       <Section
-        title="Place the ghost · tripod clips"
+        title="Track lines"
         right={
           draft.calibration.length > 0 ? (
             <Button variant="ghost" className="!min-h-9 text-xs" onClick={() => p.updateDraft((d) => ({ ...d, calibration: [] }))}>
@@ -108,44 +85,9 @@ export function GhostPanel(p: Props) {
         }
       >
         <p className="mb-2 text-xs text-muted">
-          Tap where each painted line crosses the runner’s lane (near edge), then drag the hollow handle along the line to the lane’s far edge. Two lines map distance linearly; a third makes it perspective-correct.
+          Tap where each painted line crosses the runner’s lane (near edge), then drag the hollow handle along the line to the lane’s far edge. Two lines map distance linearly; a third makes it perspective-correct. Tracking uses the same lines as distance anchors.
         </p>
-        {slots.map((s) => {
-          const idx = findLine(s.role);
-          const line = idx >= 0 ? draft.calibration[idx] : null;
-          const placed = line !== null && Number.isFinite(line.near.x);
-          const active = p.placing !== null && p.placing === idx;
-          return (
-            <div key={s.role} className={`mb-2 rounded-md border p-2 ${active ? 'border-ghost1' : 'border-line'}`}>
-              <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium">{s.label}</div>
-                  <div className="num text-[11px] text-muted">
-                    {s.role === 'mid' ? (
-                      <span className="inline-flex items-center gap-1">
-                        at
-                        <input aria-label="Middle line distance" type="number" min={1} max={D - 1} value={midDist} onChange={(e) => setMidDist(e.target.value)} className="num h-7 w-16 rounded border border-line bg-bg px-1 text-ink" />
-                        m
-                      </span>
-                    ) : (
-                      `${s.distance} m`
-                    )}
-                    {placed ? ' · placed' : ' · not placed'}
-                  </div>
-                </div>
-                <Button
-                  variant={active ? 'primary' : 'subtle'}
-                  className="!min-h-10 text-xs"
-                  onClick={() => (active ? p.setPlacing(null) : beginPlace(s.role, s.distance))}
-                  disabled={draft.setup.cameraKind === 'pan'}
-                >
-                  <MapPin size={14} />
-                  {active ? 'Tap the frame…' : placed ? 'Re-place' : 'Place'}
-                </Button>
-              </div>
-            </div>
-          );
-        })}
+        <LinesEditor draft={draft} placing={p.placing} setPlacing={p.setPlacing} updateDraft={p.updateDraft} />
         <div className="micro mt-1">
           Mapping: {p.geometryKind === 'projective' ? 'perspective-correct (3 lines)' : p.geometryKind === 'linear' ? 'linear (2 lines)' : 'needs start and finish lines'}
         </div>

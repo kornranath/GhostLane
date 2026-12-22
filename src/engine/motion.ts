@@ -58,6 +58,9 @@ export interface PanEstimateOptions {
   minHorizontalTexture?: number;
   /** Use at most this many of the most textured blocks (default 48). */
   maxBlocks?: number;
+  /** Centre of the search window (predicted image shift, pixels). */
+  offsetX?: number;
+  offsetY?: number;
 }
 
 export interface BlockMatch {
@@ -88,6 +91,8 @@ export function matchBlocks(a: GrayImage, b: GrayImage, opts: PanEstimateOptions
   const ry = opts.searchY ?? 6;
   const minTex = opts.minHorizontalTexture ?? 4;
   const maxBlocks = opts.maxBlocks ?? 48;
+  const ox = Math.round(opts.offsetX ?? 0);
+  const oy = Math.round(opts.offsetY ?? 0);
   const W = a.width;
   const Hh = a.height;
   const inside = (px: number, py: number, r: Box) => px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
@@ -97,8 +102,10 @@ export function matchBlocks(a: GrayImage, b: GrayImage, opts: PanEstimateOptions
   // 1. Candidate blocks, ranked by horizontal texture. Lane lines are horizontal and carry no
   //    horizontal-motion information, so |∂I/∂x| (not overall variance) is the criterion.
   const candidates: { bx: number; by: number; tex: number }[] = [];
-  for (let by = ry; by + bs + ry <= Hh; by += step) {
-    for (let bx = rx; bx + bs + rx <= W; bx += step) {
+  for (let by = Math.max(0, ry - oy); by + bs + ry + oy <= Hh; by += step) {
+    if (by + oy - ry < 0) continue;
+    for (let bx = Math.max(0, rx - ox); bx + bs + rx + ox <= W; bx += step) {
+      if (bx + ox - rx < 0) continue;
       if (opts.regions && !opts.regions.some((r) => inside(bx + bs / 2, by + bs / 2, r))) continue;
       if (overlapsMask(bx, by)) continue;
       let tex = 0;
@@ -125,7 +132,7 @@ export function matchBlocks(a: GrayImage, b: GrayImage, opts: PanEstimateOptions
         let sad = 0;
         for (let y = 0; y < bs; y++) {
           const ra = (by + y) * W + bx;
-          const rb = (by + y + dy) * W + bx + dx;
+          const rb = (by + y + dy + oy) * W + bx + dx + ox;
           for (let x = 0; x < bs; x++) sad += Math.abs(a.data[ra + x] - b.data[rb + x]);
         }
         rowCosts.push(sad);
@@ -149,7 +156,7 @@ export function matchBlocks(a: GrayImage, b: GrayImage, opts: PanEstimateOptions
     const suby = parabolic(costs[bj - 1][bi], best, costs[bj + 1][bi]);
     const ccx = bx + bs / 2;
     const ccy = by + bs / 2;
-    out.push({ x1: ccx, y1: ccy, x2: ccx + bi - rx + subx, y2: ccy + bj - ry + suby, score: best / (bs * bs) });
+    out.push({ x1: ccx, y1: ccy, x2: ccx + ox + bi - rx + subx, y2: ccy + oy + bj - ry + suby, score: best / (bs * bs) });
   }
   return out;
 }

@@ -190,3 +190,66 @@ export function drawLoupe(ctx: CanvasRenderingContext2D, source: CanvasImageSour
   ctx.lineWidth = 2;
   ctx.stroke();
 }
+
+// ---------------- Tracking overlay (M3) ----------------
+
+export interface TrackDraw {
+  boxes: { box: { x: number; y: number; w: number; h: number }; color: string; label?: string }[];
+  /** Torso keyframes of the active runner, in video pixels. */
+  path: { x: number; y: number; manual: boolean }[];
+  /** Torso point at the current frame (interpolated), if inside the tracked range. */
+  current: { x: number; y: number; manual: boolean } | null;
+  editable: boolean;
+}
+
+export function drawTracking(ctx: CanvasRenderingContext2D, v: ViewTransform, t: TrackDraw): void {
+  ctx.save();
+  for (const b of t.boxes) {
+    const p0 = toScreen(v, { x: b.box.x, y: b.box.y });
+    const p1 = toScreen(v, { x: b.box.x + b.box.w, y: b.box.y + b.box.h });
+    ctx.strokeStyle = b.color;
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+    ctx.setLineDash([]);
+    if (b.label) {
+      ctx.font = '600 11px system-ui, sans-serif';
+      const w = ctx.measureText(b.label).width + 10;
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(p0.x, p0.y - 18, w, 16);
+      ctx.fillStyle = b.color;
+      ctx.fillText(b.label, p0.x + 5, p0.y - 6);
+    }
+  }
+  ctx.globalAlpha = t.editable ? 0.95 : 0.55;
+  for (const p of t.path) {
+    const s = toScreen(v, p);
+    if (p.manual) {
+      ctx.fillStyle = '#FFB800';
+      ctx.fillRect(s.x - 3, s.y - 3, 6, 6);
+    } else {
+      ctx.fillStyle = '#00E5FF';
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  if (t.current) {
+    const s = toScreen(v, t.current);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = t.current.manual ? '#FFB800' : '#F3F6FC';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, t.editable ? 9 : 6, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(s.x - 14, s.y);
+    ctx.lineTo(s.x + 14, s.y);
+    ctx.moveTo(s.x, s.y - 14);
+    ctx.lineTo(s.x, s.y + 14);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  ctx.restore();
+}

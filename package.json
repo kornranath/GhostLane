@@ -1,6 +1,6 @@
 {
   "name": "ghostlane",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Sprint timing and ghost-runner overlay. Local-first PWA.",
   "scripts": {
     "dev": "vite",
@@ -9,10 +9,13 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "predev": "node scripts/copy-mediapipe-wasm.mjs",
+    "prebuild": "node scripts/copy-mediapipe-wasm.mjs"
   },
   "type": "module",
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0",
     "idb": "^8.0.4",
     "lucide-react": "^1.94.0",
     "mp4box": "^2.6.0",
@@ -20,6 +23,7 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.12",

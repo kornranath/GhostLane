@@ -6,8 +6,24 @@ import { computeSplits, runStats, splitDistances, type RunStats, type Split } fr
 import { curveFromModel, fitSprintModel, modelD, solveTargetModel, tauFromHistory, DEFAULT_TAU_S } from '../engine/sprintModel';
 import { combineUncertainty, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from '../engine/timing';
 import type { Ghost } from '../engine/ghost';
+import { measureRun, type MappingKind } from '../engine/measure';
+import type { TrackingData } from '../engine/trackingPipeline';
+import { focalFromHfov } from '../engine/cameraModel';
+import { sampleCurve } from '../engine/kinematics';
+import type { CalibrationLine } from '../types';
 
-export type ResultMethod = 'model-from-total' | 'model-from-anchors';
+export type ResultMethod = 'model-from-total' | 'model-from-anchors' | 'tracked';
+
+export interface TrackedDetails {
+  mapping: MappingKind;
+  cameraMode: 'tripod' | 'pan' | 'fallback';
+  distanceSigmaM: number;
+  trackCoverage: number;
+  /** Mapped torso samples (t since start, d) behind the curve. */
+  samples: { t: number; d: number }[];
+  finishSuggestion: number | null;
+  finishSubFrame: boolean;
+}
 
 export interface RunnerResult {
   totalTimeS: number;
@@ -21,6 +37,7 @@ export interface RunnerResult {
   /** Confidence of the estimated splits / speeds (the total time itself is a direct measurement). */
   confidence: Confidence;
   tauSource: 'history' | 'default' | 'fitted';
+  tracked?: TrackedDetails;
   anchorTimes: { distanceM: number; tS: number }[];
   warnings: string[];
 }
@@ -118,6 +135,57 @@ export function computeRunnerResult(input: ResultInput): RunnerResult | null {
   };
 }
 
+export interface TrackedInput extends ResultInput {
+  tracking: TrackingData;
+  calibration: CalibrationLine[];
+  athleteHeightM: number;
+  width: number;
+}
+
+/** Tracked measurement (M3). Falls back to null when tracking cannot produce a curve. */
+export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
+  const { runner, setup } = input;
+  if (runner.startFrame === null || runner.finishFrame === null || runner.finishFrame <= runner.startFrame) return null;
+  const m = measureRun({
+    pts: input.pts,
+    frameTime: input.frameTime,
+    setup,
+    tracking: input.tracking,
+    edits: { manual: runner.keyframes ?? [], deleted: runner.deletedFrames ?? [] },
+    startFrame: runner.startFrame,
+    finishFrame: runner.finishFrame,
+    anchors: runner.anchors,
+    lines: input.calibration,
+    athleteHeightM: input.athleteHeightM,
+    f: focalFromHfov(input.width),
+    cx: input.width / 2,
+  });
+  if (!m) return null;
+  return {
+    totalTimeS: m.totalTimeS,
+    uncertaintyS: m.uncertaintyS,
+    formatted: m.formatted,
+    method: 'tracked',
+    model: m.model,
+    curve: m.curve,
+    splits: m.splits,
+    stats: m.stats,
+    confidence: m.confidence,
+    tauSource: 'fitted',
+    anchorTimes: m.anchorTimes,
+    warnings: m.warnings,
+    tracked: {
+      mapping: m.mapping,
+      cameraMode: m.cameraMode,
+      distanceSigmaM: m.distanceSigmaM,
+      trackCoverage: m.trackCoverage,
+      samples: m.samples,
+      finishSuggestion: m.finishSuggestion,
+      finishSubFrame: m.finishSubFrame,
+    },
+  };
+}
+
 export interface SourceInfo {
   fileName: string;
   fingerprint: string;
@@ -143,7 +211,7 @@ export function buildRun(id: string, athleteId: string, result: RunnerResult, se
       fingerprint: src.fingerprint,
       captureFps: setup.captureFps,
       slowMoFactor: setup.slowMoFactor,
-      cameraMode: 'fallback',
+      cameraMode: result.tracked?.cameraMode ?? 'fallback',
     },
     tags: [],
     isDemo: src.isDemo || undefined,
@@ -189,7 +257,7 @@ export function ghostFromRun(run: Run, athlete: Athlete | undefined, color: stri
 /** Runner's estimated distance at real time t since start, from the result model (M2: "model est."). */
 export function runnerDistanceAt(result: RunnerResult, setup: ClipSetup, t: number): number {
   if (t <= 0) return setup.event.startType === 'flying' ? modelD(result.model, 'flying', t) : 0;
-  if (t <= result.totalTimeS) return modelD(result.model, setup.event.startType, t);
+  if (t <= result.totalTimeS) return result.method === 'tracked' ? sampleCurve(result.curve, t).d : modelD(result.model, setup.event.startType, t);
   // After the finish, continue at the finish speed (only used for gap display shortly after).
   const vEnd = result.curve[result.curve.length - 1].v;
   return setup.event.distanceM + vEnd * (t - result.totalTimeS);

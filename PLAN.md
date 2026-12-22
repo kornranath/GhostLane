@@ -23,15 +23,22 @@ Each milestone ends with `npm test` passing, `npm run build` with zero errors, a
 - [x] Load demo: demo squad + pre-approved PR, removable in one click
 - [x] Desktop / phone portrait / phone landscape layouts
 - [x] Playwright smoke test (desktop + mobile)
-- [x] **STOP: report and ask for real-track-video testing** ← we are here
+- [x] **STOP: report and ask for real-track-video testing**
 
 M2 notes: chart deck deferred to M4 (synced chart is an M4 item). Pinch/wheel zoom and the loupe are in.
 Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 
 ## M3 — Tracking and camera
-- [ ] Worker tracking (ObjectDetector + PoseLandmarker), multiple runners, keyframe editing
-- [ ] Pan estimation in worker, least-squares solver, fallbacks, confidence labels
-- [ ] Speed curve, splits; synthetic end-to-end targets; MediaPipe fixture test (skips if missing)
+- [x] Worker tracking (ObjectDetector + PoseLandmarker, GPU→CPU), per-runner seed tap, multiple runners, torso keyframe editing
+- [x] Pan estimation (keyframe graph), least-squares solver with posture factor + distance σ, fallbacks, confidence labels
+- [x] Speed curve (chart vs PR), tracked splits; synthetic end-to-end targets (tripod 60 m, pan 100 m) met
+- [x] MediaPipe fixture test (Google Chrome; skips with reason if footage or models missing)
+- [x] Tracking cache (DB v2), cascade deletes; first-movement and finish-crossing suggestions
+- [ ] **Needs the user:** model files in `public/models/` (download needs OK) and footage in `tests/fixtures/`
+- [x] **STOP: report** ← we are here
+
+M3 notes: pitch is estimated but not used in projection (measured effect ~0.15%). Ghost on panning
+clips moved to M4. Real-footage detection is untested until models + footage arrive.
 
 ## M4 — Ghost studio and HUD
 - [ ] Silhouette, skeleton; 3 ghosts; teammate / squad-best / target ghosts; radar; synced chart

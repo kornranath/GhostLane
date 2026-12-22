@@ -113,3 +113,34 @@ test('layout: the page never scrolls sideways (phone and desktop)', async ({ pag
   await page.getByRole('button', { name: 'Squad' }).first().click();
   expect(await fits()).toBe(true);
 });
+
+test('tracking: the panning demo is tracked on-device and Results shows measured splits and the speed curve', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('Load a demo clip').selectOption('pan100-60');
+  await page.getByRole('tab', { name: 'Analyse' }).click().catch(() => undefined);
+  await page.getByTestId('track-runner').click();
+  await expect(page.getByTestId('track-summary')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('track-summary')).toContainText('camera model with measured pan');
+  await page.getByText('Results', { exact: true }).click();
+  const t = page.getByTestId('result-time-0');
+  await expect(t).toContainText('±0.03');
+  await expect(page.getByTestId('speed-chart').first()).toBeVisible();
+  await expect(page.getByText('tracked · high').first()).toBeVisible();
+});
+
+test('tracking: torso edits are counted and can be undone; tracking can be cleared', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('Load a demo clip').selectOption('tripod60-60');
+  await page.getByText('Analyse', { exact: true }).click();
+  await page.getByTestId('track-runner').click();
+  await expect(page.getByTestId('track-summary')).toContainText('perspective-correct', { timeout: 60_000 });
+  await page.getByTestId('edit-torso').click();
+  const stage = page.getByTestId('stage');
+  const box = (await stage.boundingBox())!;
+  await stage.click({ position: { x: box.width * 0.2, y: box.height * 0.5 } });
+  await expect(page.getByRole('button', { name: 'Undo all edits (1)' })).toBeVisible();
+  await page.getByRole('button', { name: 'Undo all edits (1)' }).click();
+  await expect(page.getByRole('button', { name: 'Undo all edits (0)' })).toBeVisible();
+  await page.getByRole('button', { name: 'Clear tracking' }).click();
+  await expect(page.getByTestId('track-summary')).toHaveCount(0);
+});

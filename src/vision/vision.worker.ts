@@ -1,0 +1,189 @@
+/// <reference lib="webworker" />
+// Vision worker (brief §4.2): MediaPipe ObjectDetector (person boxes) + PoseLandmarker (torso point and
+// feet) on each requested frame, plus a downscaled grayscale copy for pan estimation. Runs on the GPU
+// (WebGL in an OffscreenCanvas) when available, otherwise on the CPU; the mode is reported to the UI.
+// All assets come from this app's own origin; nothing is sent anywhere.
+
+import { FilesetResolver, ObjectDetector, PoseLandmarker } from '@mediapipe/tasks-vision';
+import type { VisionRequest, VisionResponse } from './protocol';
+import type { Box, Detection } from '../engine/tracker';
+import { iou } from '../engine/tracker';
+import { toGray } from '../engine/motion';
+import { colourSignature } from '../engine/colour';
+
+declare const self: DedicatedWorkerGlobalScope;
+
+let detector: ObjectDetector | null = null;
+let pose: PoseLandmarker | null = null;
+const tileCanvas = new OffscreenCanvas(1, 1);
+const tileCtx = tileCanvas.getContext('2d', { willReadFrequently: true })!;
+const cropCanvas = new OffscreenCanvas(256, 256);
+const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true })!;
+const grayCanvas = new OffscreenCanvas(1, 1);
+const grayCtx = grayCanvas.getContext('2d', { willReadFrequently: true })!;
+
+const post = (m: VisionResponse, transfer: Transferable[] = []) => self.postMessage(m, transfer);
+
+async function assetExists(url: string): Promise<boolean> {
+  try {
+    const r = await fetch(url, { method: 'HEAD' });
+    // Dev servers and many static hosts answer unknown paths with index.html (200).
+    return r.ok && !(r.headers.get('content-type') ?? '').includes('text/html');
+  } catch {
+    return false;
+  }
+}
+
+async function init(id: number, req: Extract<VisionRequest, { type: 'init' }>) {
+  // Absolute same-origin URLs: Vite's dev server rewrites root-relative dynamic imports (adds ?import),
+  // which breaks MediaPipe's loader import; absolute URLs are left alone. Still this origin only.
+  const abs = (u: string) => new URL(u, self.location.origin).href;
+  req = { ...req, assets: { wasmBase: abs(req.assets.wasmBase), detectorModel: abs(req.assets.detectorModel), poseModel: abs(req.assets.poseModel) } };
+  const missing = [];
+  for (const url of [req.assets.detectorModel, req.assets.poseModel]) if (!(await assetExists(url))) missing.push(url.split('/').pop());
+  if (missing.length) {
+    post({ id, type: 'error', code: 'models-missing', message: `Tracking models are not installed (${missing.join(', ')} missing from /models).` });
+    return;
+  }
+  let lastError: unknown = null;
+  const fileset = await FilesetResolver.forVisionTasks(req.assets.wasmBase, true);
+  for (const delegate of (req.preferGpu ? ['GPU', 'CPU'] : ['CPU']) as ('GPU' | 'CPU')[]) {
+    try {
+      detector = await ObjectDetector.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: req.assets.detectorModel, delegate },
+        runningMode: 'IMAGE',
+        categoryAllowlist: ['person'],
+        scoreThreshold: 0.25,
+        maxResults: 16,
+      });
+      pose = await PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: req.assets.poseModel, delegate },
+        runningMode: 'IMAGE',
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.3,
+        minPosePresenceConfidence: 0.3,
+      });
+      post({ id, type: 'ready', delegate });
+      return;
+    } catch (e) {
+      lastError = e;
+      detector?.close();
+      pose?.close();
+      detector = null;
+      pose = null;
+    }
+  }
+  post({ id, type: 'error', code: 'init-failed', message: `Could not start on-device tracking: ${lastError instanceof Error ? lastError.message : String(lastError)}` });
+}
+
+/** Person boxes from the full frame plus overlapping tiles (small, distant runners), merged by NMS. */
+function detectPeople(bitmap: ImageBitmap, tiles: boolean): { box: Box; score: number }[] {
+  const W = bitmap.width;
+  const H = bitmap.height;
+  const found: { box: Box; score: number }[] = [];
+  const run = (sx: number, sy: number, sw: number, sh: number) => {
+    let res;
+    if (sx === 0 && sy === 0 && sw === W && sh === H) res = detector!.detect(bitmap);
+    else {
+      tileCanvas.width = sw;
+      tileCanvas.height = sh;
+      tileCtx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+      res = detector!.detect(tileCanvas);
+    }
+    for (const d of res.detections) {
+      const b = d.boundingBox;
+      if (!b) continue;
+      found.push({ box: { x: sx + b.originX, y: sy + b.originY, w: b.width, h: b.height }, score: d.categories[0]?.score ?? 0 });
+    }
+  };
+  run(0, 0, W, H);
+  if (tiles && W >= 900) {
+    const tw = Math.round(W * 0.42);
+    const th = Math.round(H * 0.6);
+    for (const fx of [0, 0.29, 0.58]) for (const fy of [0, 0.4]) run(Math.round(fx * W), Math.round(fy * H), Math.min(tw, W - Math.round(fx * W)), Math.min(th, H - Math.round(fy * H)));
+  }
+  found.sort((a, b) => b.score - a.score);
+  const kept: { box: Box; score: number }[] = [];
+  for (const f of found) {
+    const contained = (a: Box, b: Box) => {
+      const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+      const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+      return (ix * iy) / Math.max(1, a.w * a.h);
+    };
+    if (kept.some((k) => iou(k.box, f.box) > 0.45 || contained(f.box, k.box) > 0.8)) continue;
+    kept.push(f);
+  }
+  return kept;
+}
+
+const TORSO = [11, 12, 23, 24];
+const FEET = [27, 28, 29, 30, 31, 32];
+
+function poseAndColour(bitmap: ImageBitmap, p: { box: Box; score: number }): Detection {
+  const m = 0.2;
+  const cx0 = Math.max(0, p.box.x - m * p.box.w);
+  const cy0 = Math.max(0, p.box.y - m * 0.5 * p.box.h);
+  const cw = Math.min(bitmap.width - cx0, p.box.w * (1 + 2 * m));
+  const ch = Math.min(bitmap.height - cy0, p.box.h * (1 + m));
+  const scale = 256 / Math.max(cw, ch);
+  const w = Math.max(8, Math.round(cw * scale));
+  const h = Math.max(8, Math.round(ch * scale));
+  cropCanvas.width = w;
+  cropCanvas.height = h;
+  cropCtx.drawImage(bitmap, cx0, cy0, cw, ch, 0, 0, w, h);
+  const det: Detection = { box: p.box, score: p.score };
+  try {
+    const r = pose!.detect(cropCanvas);
+    const lm = r.landmarks[0];
+    if (lm) {
+      const toFrame = (l: { x: number; y: number }) => ({ x: cx0 + l.x * cw, y: cy0 + l.y * ch });
+      const torso = TORSO.map((i) => lm[i]).filter((l) => l && (l.visibility ?? 1) > 0.3);
+      if (torso.length >= 3) {
+        const pts = torso.map(toFrame);
+        det.torso = { x: pts.reduce((a, q) => a + q.x, 0) / pts.length, y: pts.reduce((a, q) => a + q.y, 0) / pts.length };
+      }
+      const feet = FEET.map((i) => lm[i]).filter((l) => l && (l.visibility ?? 1) > 0.3);
+      if (feet.length) det.footY = Math.max(...feet.map((l) => toFrame(l).y));
+    }
+  } catch {
+    // Pose is optional: the tracker falls back to the box torso point.
+  }
+  const img = cropCtx.getImageData(0, 0, w, h);
+  det.hist = colourSignature(img.data, w, h, { x: (p.box.x - cx0) * scale, y: (p.box.y - cy0) * scale, w: p.box.w * scale, h: p.box.h * scale });
+  return det;
+}
+
+function detect(id: number, req: Extract<VisionRequest, { type: 'detect' }>) {
+  const t0 = performance.now();
+  const bitmap = req.bitmap;
+  try {
+    if (!detector || !pose) throw new Error('Vision worker is not initialised');
+    const people = detectPeople(bitmap, req.tiles)
+      .filter((p) => p.box.h >= 12)
+      .slice(0, 8);
+    const dets = people.map((p) => poseAndColour(bitmap, p));
+    const ds = Math.max(1, Math.floor(req.grayDownscale));
+    grayCanvas.width = Math.floor(bitmap.width / ds);
+    grayCanvas.height = Math.floor(bitmap.height / ds);
+    grayCtx.drawImage(bitmap, 0, 0, grayCanvas.width, grayCanvas.height);
+    const gray = toGray(grayCtx.getImageData(0, 0, grayCanvas.width, grayCanvas.height).data, grayCanvas.width, grayCanvas.height, 1);
+    post({ id, type: 'result', frame: req.frame, dets, gray, ms: performance.now() - t0 }, [gray.data.buffer]);
+  } catch (e) {
+    post({ id, type: 'error', code: 'detect-failed', message: e instanceof Error ? e.message : String(e) });
+  } finally {
+    bitmap.close();
+  }
+}
+
+self.onmessage = (ev: MessageEvent<VisionRequest>) => {
+  const req = ev.data;
+  if (req.type === 'init') void init(req.id, req);
+  else if (req.type === 'detect') detect(req.id, req);
+  else if (req.type === 'dispose') {
+    detector?.close();
+    pose?.close();
+    detector = null;
+    pose = null;
+    self.close();
+  }
+};

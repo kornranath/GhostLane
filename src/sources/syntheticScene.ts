@@ -41,7 +41,7 @@ export interface SyntheticConfig {
 
 export const LANE_WIDTH_M = 1.22;
 /** Bump when the scene changes, so cached demo drafts (keyed by fingerprint) are not reused. */
-export const DEMO_SCENE_VERSION = 2;
+export const DEMO_SCENE_VERSION = 3;
 export const demoFingerprint = (variant: SyntheticVariantId, fps: SyntheticFps) => `demo:v${DEMO_SCENE_VERSION}:${variant}:${fps}`;
 
 export const DEMO_RUNNERS: SyntheticRunnerSpec[] = [
@@ -292,14 +292,19 @@ export class SyntheticScene {
   }
 
   /** Tripod calibration lines across runner A's lane at the start, each mark and the finish. */
+  /** Lines tapped where each painted line meets runner A's lane. Tripod: any frame. Pan: on the frame
+   *  runner A crosses the line (where a coach would place it), recorded with the line. */
   calibrationLines(): CalibrationLine[] {
-    if (this.cfg.variant !== 'tripod60') return [];
     const w = this.cfg.L + this.cfg.runners[0].laneOffsetM;
+    const A = this.runners[0];
+    const pan = this.cfg.variant !== 'tripod60';
     return [0, ...this.cfg.marksM, this.cfg.distanceM].map((s) => {
-      const n = this.project(s, w - LANE_WIDTH_M / 2, 0, 0);
-      const f = this.project(s, w + LANE_WIDTH_M / 2, 0, 0);
+      const frame = pan ? this.firstFrameAtOrAfter(A.startVideoS + modelTimeAtDistance(A.model, this.cfg.startType, s)) : undefined;
+      const tv = frame === undefined ? 0 : this.pts[frame];
+      const n = this.project(s, w - LANE_WIDTH_M / 2, 0, tv);
+      const f = this.project(s, w + LANE_WIDTH_M / 2, 0, tv);
       const role: CalibrationLine['role'] = s === 0 ? 'start' : s === this.cfg.distanceM ? 'finish' : 'mid';
-      return { role, distanceM: s, near: { x: n.x, y: n.y }, far: { x: f.x, y: f.y } };
+      return { role, distanceM: s, near: { x: n.x, y: n.y }, far: { x: f.x, y: f.y }, ...(frame === undefined ? {} : { frame }) };
     });
   }
 }

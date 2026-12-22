@@ -106,6 +106,8 @@ export interface CalibrationLine {
   distanceM: number;
   near: { x: number; y: number };
   far: { x: number; y: number };
+  /** Frame the line was placed on (matters for panning clips, where lines move with the camera). */
+  frame?: number;
 }
 
 export interface RunnerDraft {
@@ -119,6 +121,10 @@ export interface RunnerDraft {
   /** If true, the start/finish marks are tracker/demo suggestions not yet confirmed by the coach. */
   suggested?: boolean;
   savedRunId?: string;
+  /** Tracking: the runner the coach tapped, and their keyframe edits. */
+  seed?: { frame: number; x: number; y: number };
+  keyframes?: { frame: number; x: number; y: number }[];
+  deletedFrames?: number[];
 }
 
 export interface ClipSetup {
