@@ -1,0 +1,273 @@
+// The video stage: shows the source element, a DPR-aware overlay canvas sized to the displayed video
+// rectangle, pinch/wheel zoom and pan, draggable calibration handles with a magnifier loupe.
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { FrameSource } from '../sources/FrameSource';
+import type { CalibrationLine } from '../types';
+import type { PaceLineGeometry } from '../render/paceLineGeometry';
+import { drawCalibration, drawLoupe, drawPaceLine, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type ViewTransform } from '../render/ghostRig';
+
+export interface StageOverlay {
+  geometry: PaceLineGeometry | null;
+  paceLines: PaceLineDraw[];
+  calibration: CalibrationLine[];
+  showCalibration: boolean;
+  /** Index of the calibration line being placed (next tap places its near point), or null. */
+  placing: number | null;
+}
+
+interface Props {
+  source: FrameSource;
+  overlay: StageOverlay;
+  onCalibrationChange: (lines: CalibrationLine[]) => void;
+  onPlaced: () => void;
+  children?: ReactNode;
+}
+
+type Drag =
+  | { kind: 'handle'; line: number; end: 'near' | 'far'; pointerId: number }
+  | { kind: 'place'; pointerId: number }
+  | { kind: 'pan'; pointerId: number; startX: number; startY: number; panX: number; panY: number }
+  | null;
+
+export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, children }: Props) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const mediaRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const drag = useRef<Drag>(null);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<{ d: number; zoom: number; cx: number; cy: number; pan: { x: number; y: number } } | null>(null);
+  const [loupeAt, setLoupeAt] = useState<{ x: number; y: number } | null>(null);
+  const overlayRef = useRef(overlay);
+  overlayRef.current = overlay;
+
+  // Mount the source element.
+  useLayoutEffect(() => {
+    const host = mediaRef.current;
+    if (!host) return;
+    const el = source.element;
+    el.style.position = 'absolute';
+    el.style.left = '0';
+    el.style.top = '0';
+    el.style.width = `${source.width}px`;
+    el.style.height = `${source.height}px`;
+    el.style.transformOrigin = '0 0';
+    el.style.pointerEvents = 'none';
+    el.setAttribute('aria-label', 'Clip');
+    host.appendChild(el);
+    return () => {
+      if (el.parentElement === host) host.removeChild(el);
+    };
+  }, [source]);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    setSize({ w: el.clientWidth, h: el.clientHeight });
+    const orient = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    window.addEventListener('orientationchange', orient);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('orientationchange', orient);
+    };
+  }, []);
+
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [source]);
+
+  const view: ViewTransform = (() => {
+    const k0 = size.w && size.h ? Math.min(size.w / source.width, size.h / source.height) : 1;
+    const k = k0 * zoom;
+    const tx0 = (size.w - source.width * k) / 2;
+    const ty0 = (size.h - source.height * k) / 2;
+    return { k, tx: tx0 + pan.x, ty: ty0 + pan.y };
+  })();
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
+  useLayoutEffect(() => {
+    source.element.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.k})`;
+  }, [source, view.k, view.tx, view.ty]);
+
+  const draw = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = c.clientWidth;
+    const h = c.clientHeight;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    const ctx = c.getContext('2d')!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const ov = overlayRef.current;
+    const v = viewRef.current;
+    if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry, p);
+    if (ov.showCalibration) drawCalibration(ctx, v, ov.calibration, null);
+    if (loupeRef.current) drawLoupe(ctx, source.element, v, loupeRef.current);
+  }, [source]);
+  const loupeRef = useRef(loupeAt);
+  loupeRef.current = loupeAt;
+
+  // Redraw on every presented frame and whenever inputs change.
+  useEffect(() => source.onFrame(() => requestAnimationFrame(draw)), [source, draw]);
+  useEffect(() => {
+    const id = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(id);
+  });
+
+  // ---------------- Pointer interaction ----------------
+
+  const local = (e: React.PointerEvent | WheelEvent) => {
+    const r = wrapRef.current!.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+
+  const hitHandle = (p: { x: number; y: number }) => {
+    if (!overlay.showCalibration) return null;
+    let best: { line: number; end: 'near' | 'far'; d: number } | null = null;
+    overlay.calibration.forEach((l, i) => {
+      if (!Number.isFinite(l.near.x)) return;
+      for (const end of ['near', 'far'] as const) {
+        const s = toScreen(view, l[end]);
+        const d = Math.hypot(s.x - p.x, s.y - p.y);
+        if (d <= HANDLE_RADIUS + 12 && (!best || d < best.d)) best = { line: i, end, d };
+      }
+    });
+    return best as { line: number; end: 'near' | 'far'; d: number } | null;
+  };
+
+  const clampVideo = (p: { x: number; y: number }) => ({ x: Math.max(0, Math.min(source.width, p.x)), y: Math.max(0, Math.min(source.height, p.y)) });
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    const p = local(e);
+    pointers.current.set(e.pointerId, p);
+    (e.target as Element).setPointerCapture?.(e.pointerId);
+    if (pointers.current.size === 2) {
+      const [a, b] = [...pointers.current.values()];
+      pinch.current = { d: Math.hypot(a.x - b.x, a.y - b.y), zoom, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, pan: { ...pan } };
+      drag.current = null;
+      setLoupeAt(null);
+      return;
+    }
+    if (overlay.placing !== null) {
+      drag.current = { kind: 'place', pointerId: e.pointerId };
+      setLoupeAt(clampVideo(toVideo(view, p)));
+      return;
+    }
+    const h = hitHandle(p);
+    if (h) {
+      drag.current = { kind: 'handle', line: h.line, end: h.end, pointerId: e.pointerId };
+      setLoupeAt(overlay.calibration[h.line][h.end]);
+      return;
+    }
+    if (zoom > 1) drag.current = { kind: 'pan', pointerId: e.pointerId, startX: p.x, startY: p.y, panX: pan.x, panY: pan.y };
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    const p = local(e);
+    pointers.current.set(e.pointerId, p);
+    if (pinch.current && pointers.current.size >= 2) {
+      const [a, b] = [...pointers.current.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      const z = Math.max(1, Math.min(8, (pinch.current.zoom * d) / pinch.current.d));
+      zoomAround(z, pinch.current.cx, pinch.current.cy, pinch.current.zoom, pinch.current.pan);
+      return;
+    }
+    const dr = drag.current;
+    if (!dr || dr.pointerId !== e.pointerId) return;
+    if (dr.kind === 'pan') setPan({ x: dr.panX + p.x - dr.startX, y: dr.panY + p.y - dr.startY });
+    else if (dr.kind === 'place') setLoupeAt(clampVideo(toVideo(view, p)));
+    else if (dr.kind === 'handle') {
+      const v = clampVideo(toVideo(view, p));
+      const lines = overlay.calibration.map((l, i) => (i === dr.line ? { ...l, [dr.end]: v } : l));
+      onCalibrationChange(lines);
+      setLoupeAt(v);
+    }
+  };
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    pointers.current.delete(e.pointerId);
+    if (pointers.current.size < 2) pinch.current = null;
+    const dr = drag.current;
+    if (dr && dr.pointerId === e.pointerId) {
+      if (dr.kind === 'place' && overlay.placing !== null) {
+        const v = clampVideo(toVideo(view, local(e)));
+        const idx = overlay.placing;
+        // Far end defaults to a short segment straight up; the coach drags it onto the painted line.
+        const far = clampVideo({ x: v.x, y: v.y - Math.max(30, source.height * 0.06) });
+        const lines = overlay.calibration.map((l, i) => (i === idx ? { ...l, near: v, far } : l));
+        onCalibrationChange(lines);
+        onPlaced();
+      }
+      drag.current = null;
+      setLoupeAt(null);
+    }
+  };
+
+  const zoomAround = (z: number, cx: number, cy: number, z0: number, pan0: { x: number; y: number }) => {
+    // Keep the video point under (cx, cy) fixed while zooming from z0 to z.
+    const k0 = Math.min(size.w / source.width, size.h / source.height);
+    const base = (zz: number) => ({ tx: (size.w - source.width * k0 * zz) / 2, ty: (size.h - source.height * k0 * zz) / 2 });
+    const b0 = base(z0);
+    const vx = (cx - b0.tx - pan0.x) / (k0 * z0);
+    const vy = (cy - b0.ty - pan0.y) / (k0 * z0);
+    const b1 = base(z);
+    const nx = cx - b1.tx - vx * k0 * z;
+    const ny = cy - b1.ty - vy * k0 * z;
+    setZoom(z);
+    setPan(z === 1 ? { x: 0, y: 0 } : { x: nx, y: ny });
+  };
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const p = local(e);
+      const z = Math.max(1, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015)));
+      zoomAround(z, p.x, p.y, zoom, pan);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  });
+
+  return (
+    <div
+      ref={wrapRef}
+      className="absolute inset-0 touch-none select-none overflow-hidden"
+      style={{ cursor: overlay.placing !== null ? 'crosshair' : zoom > 1 ? 'grab' : 'default' }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      data-testid="stage"
+    >
+      <div ref={mediaRef} className="absolute inset-0" />
+      <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="overlay" />
+      {zoom > 1 && (
+        <button
+          className="micro absolute bottom-2 left-2 z-10 min-h-9 rounded bg-black/70 px-2 !text-ink"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => {
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+          }}
+        >
+          {zoom.toFixed(1)}× · reset
+        </button>
+      )}
+      {children}
+    </div>
+  );
+}

@@ -154,6 +154,9 @@ export function buildRun(id: string, athleteId: string, result: RunnerResult, se
 
 export interface PRComparison {
   isNewPR: boolean;
+  /** The difference is smaller than the combined measurement uncertainty of the two times. */
+  withinUncertainty: boolean;
+  combinedUncertaintyS: number | null;
   firstPR: boolean;
   improvementS: number | null;
   text: string;
@@ -161,12 +164,13 @@ export interface PRComparison {
 
 /** A run is a new PR when it beats the PR for the exact event (distance and start type), or none exists. */
 export function comparePR(totalTimeS: number, uncertaintyS: number, prRun: Run | null): PRComparison {
-  if (!prRun) return { isNewPR: true, firstPR: true, improvementS: null, text: 'First recorded time for this event' };
+  if (!prRun) return { isNewPR: true, withinUncertainty: false, combinedUncertaintyS: null, firstPR: true, improvementS: null, text: 'First recorded time for this event' };
   const diff = totalTimeS - prRun.totalTimeS;
   const dec = formatTimeWithUncertainty(totalTimeS, Math.max(uncertaintyS, prRun.uncertaintyS)).decimals;
   const prTxt = formatTimeWithUncertainty(prRun.totalTimeS, Math.max(uncertaintyS, prRun.uncertaintyS)).value;
   const d = `${diff < 0 ? '−' : '+'}${Math.abs(diff).toFixed(dec)} s vs ${prTxt}`;
-  return { isNewPR: diff < 0, firstPR: false, improvementS: -diff, text: d };
+  const comb = combineUncertainty(uncertaintyS, prRun.uncertaintyS);
+  return { isNewPR: diff < 0, withinUncertainty: Math.abs(diff) < comb, combinedUncertaintyS: comb, firstPR: false, improvementS: -diff, text: d };
 }
 
 export function ghostFromRun(run: Run, athlete: Athlete | undefined, color: string, label: string, id = run.id): Ghost {

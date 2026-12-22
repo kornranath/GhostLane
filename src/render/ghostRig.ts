@@ -1,0 +1,192 @@
+// Canvas renderers for the overlay. M2: pace line, calibration handles, loupe.
+// All drawing takes a transform from video pixels to canvas CSS pixels.
+
+import type { CalibrationLine } from '../types';
+import type { PaceLineGeometry } from './paceLineGeometry';
+
+export interface ViewTransform {
+  /** canvas CSS px = t + k · video px */
+  k: number;
+  tx: number;
+  ty: number;
+}
+
+export const toScreen = (v: ViewTransform, p: { x: number; y: number }) => ({ x: v.tx + v.k * p.x, y: v.ty + v.k * p.y });
+export const toVideo = (v: ViewTransform, p: { x: number; y: number }) => ({ x: (p.x - v.tx) / v.k, y: (p.y - v.ty) / v.k });
+
+export interface PaceLineDraw {
+  distanceM: number;
+  color: string;
+  label: string;
+  /** e.g. "+0.85 m · +0.09 s" */
+  gapText: string | null;
+  gapColor: string | null;
+  opacity: number;
+  heightM: number;
+}
+
+const POSTURE = 0.9;
+
+function hexA(hex: string, a: number): string {
+  const h = hex.replace('#', '');
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+/** Pace line: glowing perspective-angled line across the lane, translucent vertical beam, floating pill. */
+export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, geo: PaceLineGeometry, g: PaceLineDraw): { onScreen: boolean } {
+  const at = geo.at(g.distanceM);
+  const n = toScreen(view, at.near);
+  const f = toScreen(view, at.far);
+  const b = toScreen(view, at.base);
+  const W = ctx.canvas.clientWidth || ctx.canvas.width;
+  const onScreen = b.x > -20 && b.x < W + 20;
+  if (!onScreen || g.opacity <= 0) return { onScreen };
+  const beamH = Math.max(24, g.heightM * POSTURE * at.pxPerM * view.k);
+  ctx.save();
+  ctx.globalAlpha = g.opacity;
+
+  // Beam
+  const beamW = Math.max(6, beamH * 0.12);
+  const grad = ctx.createLinearGradient(0, b.y, 0, b.y - beamH * 1.15);
+  grad.addColorStop(0, hexA(g.color, 0.45));
+  grad.addColorStop(1, hexA(g.color, 0));
+  ctx.fillStyle = grad;
+  ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
+
+  // Glowing line across the lane (extended a little beyond the lane edges).
+  const ex = { x: f.x - n.x, y: f.y - n.y };
+  const n2 = { x: n.x - ex.x * 0.35, y: n.y - ex.y * 0.35 };
+  const f2 = { x: f.x + ex.x * 0.35, y: f.y + ex.y * 0.35 };
+  ctx.lineCap = 'round';
+  ctx.shadowColor = g.color;
+  ctx.shadowBlur = 14;
+  ctx.strokeStyle = hexA(g.color, 0.9);
+  ctx.lineWidth = Math.max(3, beamW * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(n2.x, n2.y);
+  ctx.lineTo(f2.x, f2.y);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(n2.x, n2.y);
+  ctx.lineTo(f2.x, f2.y);
+  ctx.stroke();
+
+  // Pill
+  const text = g.gapText ? `${g.label}  ${g.gapText}` : g.label;
+  ctx.font = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
+  const tw = ctx.measureText(text).width;
+  const pw = tw + 18;
+  const ph = 24;
+  const px = Math.min(Math.max(4, b.x - pw / 2), W - pw - 4);
+  const py = Math.max(4, b.y - beamH * 1.15 - ph - 6);
+  ctx.fillStyle = 'rgba(8,10,15,0.82)';
+  roundRect(ctx, px, py, pw, ph, 12);
+  ctx.fill();
+  ctx.strokeStyle = g.gapColor ?? g.color;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = '#F3F6FC';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(g.label, px + 9, py + ph / 2 + 0.5);
+  if (g.gapText) {
+    ctx.fillStyle = g.gapColor ?? g.color;
+    ctx.fillText(g.gapText, px + 9 + ctx.measureText(`${g.label}  `).width, py + ph / 2 + 0.5);
+  }
+  ctx.restore();
+  return { onScreen };
+}
+
+function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+export const HANDLE_RADIUS = 11;
+
+export function drawCalibration(ctx: CanvasRenderingContext2D, view: ViewTransform, lines: readonly CalibrationLine[], active: number | null) {
+  ctx.save();
+  lines.forEach((l, i) => {
+    if (!Number.isFinite(l.near.x) || !Number.isFinite(l.far.x)) return;
+    const n = toScreen(view, l.near);
+    const f = toScreen(view, l.far);
+    const hot = i === active;
+    ctx.strokeStyle = hot ? '#00E5FF' : 'rgba(255,184,0,0.95)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(n.x, n.y);
+    ctx.lineTo(f.x, f.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const [p, filled] of [
+      [n, true],
+      [f, false],
+    ] as const) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, HANDLE_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = filled ? 'rgba(255,184,0,0.35)' : 'rgba(8,10,15,0.5)';
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+    }
+    ctx.font = '600 11px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = '#FFB800';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(`${l.distanceM} m`, f.x + 14, f.y - 4);
+  });
+  ctx.restore();
+}
+
+/** Magnifier loupe: a zoomed view of the frame around a video-pixel point, drawn near the finger. */
+export function drawLoupe(ctx: CanvasRenderingContext2D, source: CanvasImageSource, view: ViewTransform, at: { x: number; y: number }, zoom = 4) {
+  const W = ctx.canvas.clientWidth;
+  const r = 56;
+  const s = toScreen(view, at);
+  // Place above the finger, or below if near the top edge.
+  let cx = s.x;
+  let cy = s.y - r - 36;
+  if (cy - r < 4) cy = s.y + r + 36;
+  cx = Math.min(Math.max(r + 4, cx), W - r - 4);
+  const srcR = r / (view.k * zoom);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.fillStyle = '#000';
+  ctx.fill();
+  ctx.clip();
+  try {
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(source, at.x - srcR, at.y - srcR, srcR * 2, srcR * 2, cx - r, cy - r, r * 2, r * 2);
+  } catch {
+    /* source not ready */
+  }
+  ctx.strokeStyle = '#00E5FF';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - 10, cy);
+  ctx.lineTo(cx + 10, cy);
+  ctx.moveTo(cx, cy - 10);
+  ctx.lineTo(cx, cy + 10);
+  ctx.stroke();
+  ctx.restore();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.strokeStyle = '#00E5FF';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}

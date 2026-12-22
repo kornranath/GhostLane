@@ -86,7 +86,12 @@ describe('records', () => {
     const better = comparePR(7.24, 0.024, pr);
     expect(better.isNewPR).toBe(true);
     expect(better.text).toBe('−0.18 s vs 7.42');
+    expect(better.withinUncertainty).toBe(false);
     expect(comparePR(7.5, 0.024, pr).isNewPR).toBe(false);
+    // 0.02 s better but the combined uncertainty is ±0.027 s: flagged, still the coach's call.
+    const marginal = comparePR(7.40, 0.024, pr);
+    expect(marginal.isNewPR).toBe(true);
+    expect(marginal.withinUncertainty).toBe(true);
   });
 });
 

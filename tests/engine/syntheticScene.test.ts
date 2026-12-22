@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SyntheticScene, makeSyntheticConfig } from '../../src/sources/syntheticScene';
-import { fitProjective1D, screenXFromS } from '../../src/engine/cameraModel';
+import { depthAtS, fitProjective1D, screenXFromS } from '../../src/engine/cameraModel';
 import { elapsedBetweenFrames } from '../../src/engine/timing';
 
 describe('synthetic demo ground truth', () => {
@@ -18,10 +18,15 @@ describe('synthetic demo ground truth', () => {
   it('scene projection agrees with the engine camera model (tripod, along the lane)', () => {
     const sc = new SyntheticScene(makeSyntheticConfig('tripod60', 60));
     const cam = sc.cameraParams();
+    const { pitch } = sc.headingAt(0);
     for (const s of [0, 15, 30, 45, 60]) {
-      const p = sc.project(s, cam.L, 1.0, 0);
-      // Small camera pitch shifts x by < 0.1 px.
-      expect(Math.abs(p.x - screenXFromS(cam, s, 0))).toBeLessThan(0.5);
+      for (const Z of [0, 1, 2.5]) {
+        const p = sc.project(s, cam.L, Z, 0);
+        // Yaw-only engine model plus the exact tilt factor (see CLAUDE.md, known modelling gaps).
+        const z0 = depthAtS(cam, s, 0);
+        const tilt = z0 / (z0 * Math.cos(pitch) + (sc.cfg.cameraHeightM - Z) * Math.sin(pitch));
+        expect(Math.abs(p.x - (cam.cx + (screenXFromS(cam, s, 0) - cam.cx) * tilt))).toBeLessThan(0.01);
+      }
     }
   });
 

@@ -5,7 +5,7 @@ import type { AnalysisDraft, Athlete, Run } from '../types';
 import { SCHEMA_VERSION } from '../types';
 import { approvePR, putAthlete, putRun, saveDraft } from '../storage/db';
 import { curveFromModel, modelTimeAtDistance } from '../engine/sprintModel';
-import { SyntheticScene, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from '../sources/syntheticScene';
+import { SyntheticScene, demoFingerprint, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from '../sources/syntheticScene';
 
 export const DEMO_ATHLETES: Athlete[] = [
   { id: 'demo-athlete-A', name: 'Alex Rivera', heightM: 1.8, heightSet: true, group: 'Senior', isDemo: true, updatedAt: 0 },
@@ -53,7 +53,7 @@ export function demoDraft(variant: SyntheticVariantId, fps: SyntheticFps): Analy
   const scene = new SyntheticScene(makeSyntheticConfig(variant, fps));
   const cfg = scene.cfg;
   return {
-    fingerprint: `demo:${variant}:${fps}`,
+    fingerprint: demoFingerprint(variant, fps),
     fileName: `Demo ${variant} ${fps} fps`,
     setup: {
       event: { distanceM: cfg.distanceM, startType: cfg.startType },

@@ -101,6 +101,8 @@ export interface VideoFingerprint {
 
 /** A calibration line: a segment drawn along a painted line across the runner's lane, in video pixels. */
 export interface CalibrationLine {
+  /** start = 0 m (or the fly line), finish = event distance; mid = coach-entered distance. */
+  role: 'start' | 'finish' | 'mid';
   distanceM: number;
   near: { x: number; y: number };
   far: { x: number; y: number };

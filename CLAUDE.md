@@ -26,11 +26,16 @@ src/
     cameraModel.ts pan-camera model, LM solver, s↔screen projection, 1D projective map, runner-relative fallback
     motion.ts     background pan estimation (block matching → angles → robust median)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
-  sources/      FrameSource interface; VideoFileSource (mp4box PTS table); SyntheticSource (demo + ground truth)
+  sources/      FrameSource interface; mp4Pts (incremental mp4box read); VideoFileSource (PTS table, rVFC
+                offset check, observed-timing fallback); syntheticScene (pure geometry + ground truth);
+                SyntheticSource (canvas renderer, virtual clock). Demo fingerprints carry DEMO_SCENE_VERSION.
   storage/      IndexedDB via idb: schema v1, migrations hook, delete-athlete cascade, demo cleanup
-  render/       canvas renderers (pace line + HUD in M2)
-  state/        app store (React context + reducer), draft autosave
-  components/   UI
+  render/       paceLineGeometry (pure: calibration lines → pace-line screen geometry); ghostRig (canvas:
+                pace line, calibration handles, loupe)
+  state/        analysis (pure: marks → time, ±, model curve, splits, PR comparison, Run record);
+                demo (seed squad + PRs, demo drafts); useSquad (IndexedDB-backed squad hook)
+  components/   UI: VideoStage (zoom/pan/handles/loupe), Transport, AnalysePanel, GhostPanel, ResultsPanel,
+                SquadDialog, FilmingGuide, ui primitives. App.tsx orchestrates session state + keyboard.
 tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied footage (M3)
 ```
 
@@ -68,6 +73,14 @@ tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied foo
 - **Pixel height uses optical-axis depth, not range** (see Deviations): `z = L·cos(φ − θ)/cos φ`,
   `hPx = f·H·postureFactor / z`.
 
+## Known modelling gaps (to handle in M3)
+
+- **Camera tilt moves screen x.** The brief's model is yaw-only. A camera tilted down by p sees a point at
+  height Z with `x = cx + f·xc / (zc·cos p + (h_cam − Z)·sin p)`: about 0.5% at the frame edge for a camera
+  4 m up tilted 4°. M3 projection should include the estimated `pitch(t)` (and a camera-height estimate).
+- **Runner-relative fallback on a following pan** under-measures distance (runner stays centred); the anchor
+  rescale then carries the result. Confidence must be low in that case.
+
 ## Design tokens
 
 | Token | Value |
@@ -96,3 +109,19 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
    so the pace line can be drawn perspective-angled across the lane. One tap still works; the segment
    defaults to vertical.
 5. **Toolchain versions** are current releases: TypeScript 7, Vite 8, Vitest 5, Tailwind 4, React 18.
+6. **Whole-frame PTS offsets** cannot be detected from presented timestamps alone; the rVFC check is
+   anchored on frame 0 (VideoFileSource steps to frame 1 and back to 0 after load).
+7. **NEW PR within uncertainty:** the banner still appears (coach decides) but says when the improvement
+   is smaller than the combined uncertainty of the two times.
+8. **Gap signs:** both gaps follow the brief's definitions, so both are negative when the runner is ahead
+   (F1-style deltas). The brief's radar example "+1.85 m (−0.21 s)" mixes signs and contradicts them.
+9. **Clip setup asks Tripod / Panning** (M2 needs it to know whether calibration lines stay put). M3
+   will detect it from the pan estimate.
+
+## Testing notes
+
+- Engine + analysis + mp4 parsing: `tests/engine/*.test.ts` (Vitest, Node). `mp4Pts.test.ts` builds a
+  phone-shaped MP4 by hand (moov at end, VFR, ctts, elst) because there is no ffmpeg here.
+- Playwright Chromium has no H.264 decoder, so e2e tests use the synthetic demo only. Real-file decoding
+  must be checked on real devices.
+- `.claude/launch.json` runs the dev server on port 5199 for the in-app browser.

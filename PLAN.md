@@ -12,18 +12,21 @@ Each milestone ends with `npm test` passing, `npm run build` with zero errors, a
 - [x] Tests for every acceptance item in brief §11 M1
 
 ## M2 — Vertical slice (desktop and phone)
-- [ ] FrameSource interface; VideoFileSource (incremental mp4box, PTS, rVFC check, fallback); SyntheticSource (tripod 60 m, panning 100 m; 30/60/240 fps)
-- [ ] Frame-accurate stepping, transport, keyboard shortcuts
-- [ ] Clip setup (event, start type, slow-mo, athletes, camera position)
-- [ ] Mark start and finish; time ± uncertainty; model-est. splits
-- [ ] Squad basics: add athlete (height), delete athlete + all data
-- [ ] Save run, NEW PR banner, approve PR / save as normal run
-- [ ] Tripod pace-line ghost via 1D projective calibration (2 or 3 lines), live gap labelled "model est."
-- [ ] Draft autosave per video fingerprint
-- [ ] Load demo: demo squad + pre-approved PR, removable in one click
-- [ ] Desktop / phone portrait / phone landscape layouts
-- [ ] Playwright smoke test (desktop + mobile)
-- [ ] **STOP: report and ask for real-track-video testing**
+- [x] FrameSource interface; VideoFileSource (incremental mp4box, PTS, rVFC check, fallback); SyntheticSource (tripod 60 m, panning 100 m; 30/60/240 fps)
+- [x] Frame-accurate stepping, transport, keyboard shortcuts
+- [x] Clip setup (event, start type, slow-mo, athletes, camera position)
+- [x] Mark start and finish; time ± uncertainty; model-est. splits
+- [x] Squad basics: add athlete (height), delete athlete + all data
+- [x] Save run, NEW PR banner, approve PR / save as normal run
+- [x] Tripod pace-line ghost via 1D projective calibration (2 or 3 lines), live gap labelled "model est."
+- [x] Draft autosave per video fingerprint
+- [x] Load demo: demo squad + pre-approved PR, removable in one click
+- [x] Desktop / phone portrait / phone landscape layouts
+- [x] Playwright smoke test (desktop + mobile)
+- [x] **STOP: report and ask for real-track-video testing** ← we are here
+
+M2 notes: chart deck deferred to M4 (synced chart is an M4 item). Pinch/wheel zoom and the loupe are in.
+Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 
 ## M3 — Tracking and camera
 - [ ] Worker tracking (ObjectDetector + PoseLandmarker), multiple runners, keyframe editing

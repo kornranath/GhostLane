@@ -40,6 +40,9 @@ export interface SyntheticConfig {
 }
 
 export const LANE_WIDTH_M = 1.22;
+/** Bump when the scene changes, so cached demo drafts (keyed by fingerprint) are not reused. */
+export const DEMO_SCENE_VERSION = 2;
+export const demoFingerprint = (variant: SyntheticVariantId, fps: SyntheticFps) => `demo:v${DEMO_SCENE_VERSION}:${variant}:${fps}`;
 
 export const DEMO_RUNNERS: SyntheticRunnerSpec[] = [
   { key: 'A', name: 'Alex Rivera', heightM: 1.8, color: '#f4f4f4', model: { vmax: 10.2, tau: 1.15, c: 0 }, laneOffsetM: 0, startDelayS: 0 },
@@ -50,8 +53,9 @@ export function makeSyntheticConfig(variant: SyntheticVariantId, fps: SyntheticF
   const width = 1280;
   const height = 720;
   const base = { fps, width, height, f: focalFromHfov(width, 67), cameraHeightM: 1.3, startType: 'blocks' as StartType, preRollS: 1.0, postRollS: 1.6, dir: 1 as const, runners: DEMO_RUNNERS };
-  if (variant === 'tripod60') return { ...base, variant, distanceM: 60, marksM: [30], L: 52, s0: 30 };
-  return { ...base, variant, distanceM: 100, marksM: [30, 60], L: 25, s0: 50 };
+  // Tripod: filmed from the stands (4 m up) far enough back to see the whole 60 m.
+  if (variant === 'tripod60') return { ...base, variant, cameraHeightM: 4, distanceM: 60, marksM: [30], L: 48, s0: 30 };
+  return { ...base, variant, cameraHeightM: 1.6, distanceM: 100, marksM: [30, 60], L: 22, s0: 50 };
 }
 
 export interface SyntheticRunnerTruth {
@@ -151,14 +155,14 @@ export class SyntheticScene {
   /** Camera heading (radians from the lane perpendicular) and pitch at video time tv. */
   headingAt(tv: number): { theta: number; pitch: number } {
     const c = this.cfg;
-    if (c.variant === 'tripod60') return { theta: 0, pitch: 0.02 };
+    if (c.variant === 'tripod60') return { theta: 0, pitch: 0.075 };
     // Panning: follow runner A with a small lag plus hand jitter.
     const a = this.runners[0];
     const tLag = Math.max(0, tv - a.startVideoS - 0.12);
     const s = tv < a.startVideoS ? 0 : modelD(a.model, c.startType, tLag);
     const target = Math.atan((c.dir * (s - c.s0)) / c.L);
     const jitter = 0.006 * Math.sin(9.1 * tv) + 0.004 * Math.sin(23.3 * tv + 1);
-    const pitch = 0.025 + 0.005 * Math.sin(5.3 * tv) + 0.002 * Math.sin(17.1 * tv);
+    const pitch = 0.06 + 0.005 * Math.sin(5.3 * tv) + 0.002 * Math.sin(17.1 * tv);
     return { theta: target + 0.03 + jitter, pitch };
   }
 
@@ -294,7 +298,8 @@ export class SyntheticScene {
     return [0, ...this.cfg.marksM, this.cfg.distanceM].map((s) => {
       const n = this.project(s, w - LANE_WIDTH_M / 2, 0, 0);
       const f = this.project(s, w + LANE_WIDTH_M / 2, 0, 0);
-      return { distanceM: s, near: { x: n.x, y: n.y }, far: { x: f.x, y: f.y } };
+      const role: CalibrationLine['role'] = s === 0 ? 'start' : s === this.cfg.distanceM ? 'finish' : 'mid';
+      return { role, distanceM: s, near: { x: n.x, y: n.y }, far: { x: f.x, y: f.y } };
     });
   }
 }

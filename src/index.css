@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #080a0f;
+  --color-panel: #11151e;
+  --color-panel2: #161b26;
+  --color-line: #1e2534;
+  --color-ink: #f3f6fc;
+  --color-muted: #8b95a9;
+  --color-ghost1: #00e5ff;
+  --color-ghost2: #ffb800;
+  --color-ghost3: #b388ff;
+  --color-ahead: #00e676;
+  --color-behind: #ff3b5c;
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+/* Every clock, speed, split and delta: monospace tabular numerals so digits never jitter. */
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* Uppercase tracked micro-labels. */
+.micro { font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--color-muted); font-weight: 600; }
+
+:focus-visible { outline: 2px solid var(--color-ghost1); outline-offset: 2px; }
+
+input[type="range"] { accent-color: var(--color-ghost1); }
+select, input[type="number"], input[type="text"] { color-scheme: dark; }
+
+/* ---------- Layouts: desktop, phone portrait, phone landscape ---------- */
+.app-shell { display: flex; flex-direction: column; height: 100dvh; }
+.workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.stage-col { display: flex; flex-direction: column; min-height: 0; }
+.stage-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 52dvh; background: #000; }
+.rail { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--color-line); background: var(--color-panel); }
+
+@media (min-width: 1024px) {
+  .workspace { flex-direction: row; }
+  .stage-col { flex: 1; min-width: 0; }
+  .stage-wrap { flex: 1; aspect-ratio: auto; max-height: none; }
+  .rail { flex: 0 0 380px; border-top: 0; border-left: 1px solid var(--color-line); }
+}
+
+/* Phone landscape: full-bleed video, minimal transport + HUD; panel slides over on demand. */
+@media (orientation: landscape) and (max-height: 520px) {
+  .app-header { display: none; }
+  .workspace { flex-direction: row; }
+  .stage-col { flex: 1; position: relative; }
+  .stage-wrap { flex: 1; aspect-ratio: auto; max-height: none; height: 100dvh; }
+  .transport { position: absolute; left: 0; right: 0; bottom: 0; background: linear-gradient(transparent, rgba(8,10,15,.85)); border-top: 0 !important; }
+  .rail { position: fixed; top: 0; right: 0; bottom: 0; width: min(380px, 70vw); z-index: 40; transform: translateX(100%); transition: transform .2s; }
+  .rail.open { transform: none; }
+  .landscape-only { display: flex !important; }
+}
+.landscape-only { display: none; }

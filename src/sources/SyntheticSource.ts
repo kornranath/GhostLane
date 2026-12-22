@@ -4,7 +4,7 @@
 import type { VideoFingerprint } from '../types';
 import { frameIndexAtTime } from '../engine/timing';
 import type { FrameSource } from './FrameSource';
-import { LANE_WIDTH_M, SyntheticScene, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from './syntheticScene';
+import { LANE_WIDTH_M, SyntheticScene, demoFingerprint, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from './syntheticScene';
 
 const BONES: [string, string][] = [
   ['hip', 'shoulder'],
@@ -60,7 +60,7 @@ export class SyntheticSource implements FrameSource {
     this.durationS = this.scene.durationS;
     this.name = `Demo · ${variant === 'tripod60' ? 'Tripod 60 m' : 'Panning 100 m'} · ${fps} fps`;
     this.fingerprint = {
-      id: `demo:${variant}:${fps}`,
+      id: demoFingerprint(variant, fps),
       name: this.name,
       size: 0,
       durationS: this.durationS,
