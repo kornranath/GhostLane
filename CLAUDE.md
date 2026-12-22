@@ -11,7 +11,7 @@ differs from the brief, with the reason.
 | `npm run dev` | Vite dev server |
 | `npm test` | Vitest engine tests (`tests/engine`) |
 | `npm run build` | `tsc -b` (strict) + Vite production build. Must be zero errors. |
-| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against `npm run preview`, plus the footage project (Google Chrome) when `tests/fixtures/` has clips. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
+| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against a preview of `dist` on port 4183, plus the footage project (Google Chrome) when `tests/fixtures/` has clips. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
 
 ## Architecture
 
@@ -157,6 +157,10 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 15. **Detection on small runners:** full frame + 6 overlapping tiles for frames ≥ 900 px wide, NMS-merged;
    pose runs on a crop around each person (MediaPipe's full-frame pose misses 40 px people).
 16. **Ghost on panning clips moves to M4** (it needs the camera model in the renderer); gaps already work.
+17. **MediaPipe's usage metrics are blocked.** MediaPipe Tasks 1.5.0 posts performance/usage metrics (not images)
+   to `odml.pa.googleapis.com` every minute and on task close, with no option to turn it off. That breaks
+   invariant 1, so `vision.worker.ts` replaces `fetch` with one that refuses anything but this app's origin.
+   Only run MediaPipe inside that worker, and re-check with `tests/e2e/vision.spec.ts` when upgrading it.
 
 ## Testing notes
 
@@ -166,6 +170,9 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
   The `footage` project runs `tests/e2e/fixture.spec.ts` in installed Google Chrome against a second dev
   server (port 5198, own Vite cache) started only when `tests/fixtures/` has a clip; it skips with a reason
   when footage or models are missing.
+- `tests/e2e/vision.spec.ts` starts both real models in the built worker (GPU preferred, and CPU), runs one
+  frame, closes them and asserts no request leaves the origin. It makes no accuracy claim.
+- E2E uses its own preview port (4183, never reused): Vite's default 4173 may belong to another project.
 - M3 accuracy targets: `tests/engine/m3Accuracy.test.ts` renders real frames with @napi-rs/canvas for pan
   estimation (~30 s). Do not loosen its bounds; report instead.
 - `.claude/launch.json` runs the dev server on port 5199 for the in-app browser.

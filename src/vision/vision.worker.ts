@@ -11,7 +11,26 @@ import { iou } from '../engine/tracker';
 import { toGray } from '../engine/motion';
 import { colourSignature } from '../engine/colour';
 
-declare const self: DedicatedWorkerGlobalScope;
+declare const self: DedicatedWorkerGlobalScope & { import?: (url: string) => Promise<void>; ModuleFactory?: unknown };
+
+// MediaPipe clears self.ModuleFactory after creating each task and re-imports its loader for the next one.
+// In a module worker that import is served from the module cache, so the loader does not run again and the
+// second task (or the CPU retry) fails with "ModuleFactory not set". MediaPipe calls self.import when it
+// exists: use it to put the factory back every time.
+self.import = async (url: string) => {
+  const m = (await import(/* @vite-ignore */ url)) as { default: unknown };
+  self.ModuleFactory = m.default;
+};
+
+// Privacy guard (invariant 1). MediaPipe Tasks posts usage metrics to Google every minute and when a task
+// closes, with no option to turn it off. This worker may only talk to the app's own origin; the logger
+// treats the refusal as a failed send and stops itself.
+const originalFetch = self.fetch.bind(self);
+self.fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : String(input), self.location.href);
+  if (url.origin !== self.location.origin) return Promise.reject(new TypeError('Blocked: GhostLane makes no outside requests'));
+  return originalFetch(input, init);
+};
 
 let detector: ObjectDetector | null = null;
 let pose: PoseLandmarker | null = null;

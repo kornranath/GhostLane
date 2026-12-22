@@ -4,12 +4,16 @@ import { defineConfig, devices } from '@playwright/test';
 // The footage test needs a dev server; start it only when there is footage to test.
 const hasFootage = existsSync('tests/fixtures') && readdirSync('tests/fixtures').some((f) => /\.(mp4|mov|m4v|webm)$/i.test(f));
 
+// Own port, never reused: 4173 is Vite's default, so another project's preview may already be there and the
+// tests would silently run against the wrong app.
+const PREVIEW = 'http://localhost:4183';
+
 export default defineConfig({
   testDir: 'tests/e2e',
   timeout: 60_000,
-  use: { baseURL: 'http://localhost:4173', trace: 'retain-on-failure' },
+  use: { baseURL: PREVIEW, trace: 'retain-on-failure' },
   webServer: [
-    { command: 'npm run preview', url: 'http://localhost:4173', reuseExistingServer: true, timeout: 60_000 },
+    { command: 'npx vite preview --port 4183 --strictPort', url: PREVIEW, reuseExistingServer: false, timeout: 60_000 },
     // Dev server for the footage test (app modules importable, fixtures served from the project). Its own
     // dependency cache, so it can run beside another dev server (Vite locks a cache to one server).
     ...(hasFootage

@@ -34,11 +34,12 @@ Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 - [x] Speed curve (chart vs PR), tracked splits; synthetic end-to-end targets (tripod 60 m, pan 100 m) met
 - [x] MediaPipe fixture test (Google Chrome; skips with reason if footage or models missing)
 - [x] Tracking cache (DB v2), cascade deletes; first-movement and finish-crossing suggestions
-- [ ] **Needs the user:** model files in `public/models/` (download needs OK) and footage in `tests/fixtures/`
+- [x] Model files in `public/models/`; both start and run in the built worker (GPU and CPU), outside requests blocked
+- [ ] **Needs the user:** footage in `tests/fixtures/`
 - [x] **STOP: report** ← we are here
 
 M3 notes: pitch is estimated but not used in projection (measured effect ~0.15%). Ghost on panning
-clips moved to M4. Real-footage detection is untested until models + footage arrive.
+clips moved to M4. Real-footage detection is untested until footage arrives.
 
 ## M4 — Ghost studio and HUD
 - [ ] Silhouette, skeleton; 3 ghosts; teammate / squad-best / target ghosts; radar; synced chart
