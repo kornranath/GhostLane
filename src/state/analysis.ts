@@ -1,0 +1,192 @@
+// Turns a clip's marks into results. Pure functions over engine modules (no DOM), unit-tested.
+
+import type { Athlete, ClipSetup, Confidence, CurvePoint, Run, RunnerDraft, SprintModelParams } from '../types';
+import { SCHEMA_VERSION } from '../types';
+import { computeSplits, runStats, splitDistances, type RunStats, type Split } from '../engine/kinematics';
+import { curveFromModel, fitSprintModel, modelD, solveTargetModel, tauFromHistory, DEFAULT_TAU_S } from '../engine/sprintModel';
+import { combineUncertainty, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from '../engine/timing';
+import type { Ghost } from '../engine/ghost';
+
+export type ResultMethod = 'model-from-total' | 'model-from-anchors';
+
+export interface RunnerResult {
+  totalTimeS: number;
+  uncertaintyS: number;
+  formatted: FormattedTime;
+  method: ResultMethod;
+  model: SprintModelParams;
+  curve: CurvePoint[];
+  splits: Split[];
+  stats: RunStats;
+  /** Confidence of the estimated splits / speeds (the total time itself is a direct measurement). */
+  confidence: Confidence;
+  tauSource: 'history' | 'default' | 'fitted';
+  anchorTimes: { distanceM: number; tS: number }[];
+  warnings: string[];
+}
+
+export interface ResultInput {
+  /** Video-time PTS table (frameTime(n) may refine it in observed mode). */
+  pts: readonly number[];
+  frameTime: (n: number) => number;
+  runner: RunnerDraft;
+  setup: ClipSetup;
+  /** τ values from the athlete's previous fitted runs. */
+  historyTaus: number[];
+}
+
+/** Elapsed real time of frame n since the runner's start mark. */
+export function realTimeSinceStart(input: Pick<ResultInput, 'frameTime' | 'setup'>, startFrame: number, n: number): number {
+  return (input.frameTime(n) - input.frameTime(startFrame)) / input.setup.slowMoFactor;
+}
+
+export function computeRunnerResult(input: ResultInput): RunnerResult | null {
+  const { runner, setup, pts } = input;
+  if (runner.startFrame === null || runner.finishFrame === null) return null;
+  if (runner.finishFrame <= runner.startFrame) return null;
+  const D = setup.event.distanceM;
+  const st = setup.event.startType;
+  const T = realTimeSinceStart(input, runner.startFrame, runner.finishFrame);
+  const sigStart = localFrameInterval(pts, runner.startFrame) / setup.slowMoFactor;
+  const sigFinish = localFrameInterval(pts, runner.finishFrame) / setup.slowMoFactor;
+  const unc = combineUncertainty(sigStart, sigFinish);
+  const warnings: string[] = [];
+
+  const anchorTimes = runner.anchors
+    .filter((a) => a.frame > runner.startFrame! && a.frame < runner.finishFrame! && a.distanceM > 0 && a.distanceM < D)
+    .map((a) => ({ distanceM: a.distanceM, tS: realTimeSinceStart(input, runner.startFrame!, a.frame) }))
+    .sort((a, b) => a.tS - b.tS);
+
+  let model: SprintModelParams;
+  let method: ResultMethod = 'model-from-total';
+  let tauSource: RunnerResult['tauSource'] = input.historyTaus.length ? 'history' : 'default';
+  const tau = st === 'flying' ? DEFAULT_TAU_S : tauFromHistory(input.historyTaus);
+
+  if (anchorTimes.length > 0) {
+    const points = [...anchorTimes.map((a) => ({ t: a.tS, d: a.distanceM })), { t: T, d: D }];
+    try {
+      const fit = fitSprintModel(points, st, { fatigue: false, ...(st === 'flying' && anchorTimes.length < 2 ? { fixedTau: 1 } : {}) });
+      const worst = Math.max(...points.map((p) => Math.abs(modelD(fit.params, st, p.t) - p.d)));
+      if (worst < 0.5 && fit.params.vmax > 0) {
+        model = fit.params;
+        method = 'model-from-anchors';
+        tauSource = 'fitted';
+      } else {
+        warnings.push('Anchors are inconsistent with a sprint curve; check the anchor frames and distances.');
+        model = solveTargetModel(D, T, st, tau).params;
+      }
+    } catch {
+      model = solveTargetModel(D, T, st, tau).params;
+    }
+  } else {
+    const sol = solveTargetModel(D, T, st, tau);
+    model = sol.params;
+    if (sol.warning) warnings.push(sol.warning);
+  }
+
+  const curve = curveFromModel(model, st, T);
+  const splits = computeSplits(curve, splitDistances(D, anchorTimes.map((a) => a.distanceM)), [...anchorTimes.map((a) => a.distanceM), D]);
+  // Direct splits use the measured crossing times exactly (the model passes within mm of them).
+  for (const s of splits) {
+    const a = anchorTimes.find((x) => Math.abs(x.distanceM - s.distanceM) < 1e-6);
+    if (a) s.timeS = a.tS;
+    if (Math.abs(s.distanceM - D) < 1e-6) s.timeS = T;
+  }
+  let prevT = 0;
+  let prevD = 0;
+  for (const s of splits) {
+    s.segmentS = s.timeS - prevT;
+    s.segmentSpeedMps = s.segmentS > 0 ? (s.distanceM - prevD) / s.segmentS : 0;
+    prevT = s.timeS;
+    prevD = s.distanceM;
+  }
+  const stats = runStats(curve, D, T);
+  const confidence: Confidence = method === 'model-from-anchors' && anchorTimes.length >= 2 ? 'medium' : 'low';
+  return {
+    totalTimeS: T,
+    uncertaintyS: unc,
+    formatted: formatTimeWithUncertainty(T, unc),
+    method,
+    model,
+    curve,
+    splits,
+    stats,
+    confidence,
+    tauSource,
+    anchorTimes,
+    warnings,
+  };
+}
+
+export interface SourceInfo {
+  fileName: string;
+  fingerprint: string;
+  fileFps: number;
+  isDemo: boolean;
+}
+
+export function buildRun(id: string, athleteId: string, result: RunnerResult, setup: ClipSetup, src: SourceInfo): Run {
+  return {
+    id,
+    athleteId,
+    event: { ...setup.event },
+    recordedAt: Date.now(),
+    totalTimeS: result.totalTimeS,
+    uncertaintyS: result.uncertaintyS,
+    confidence: result.confidence,
+    curve: result.curve,
+    model: result.model,
+    anchors: [...result.anchorTimes, { distanceM: setup.event.distanceM, tS: result.totalTimeS }],
+    method: result.method,
+    source: {
+      fileName: src.fileName,
+      fingerprint: src.fingerprint,
+      captureFps: setup.captureFps,
+      slowMoFactor: setup.slowMoFactor,
+      cameraMode: 'fallback',
+    },
+    tags: [],
+    isDemo: src.isDemo || undefined,
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: Date.now(),
+  };
+}
+
+export interface PRComparison {
+  isNewPR: boolean;
+  firstPR: boolean;
+  improvementS: number | null;
+  text: string;
+}
+
+/** A run is a new PR when it beats the PR for the exact event (distance and start type), or none exists. */
+export function comparePR(totalTimeS: number, uncertaintyS: number, prRun: Run | null): PRComparison {
+  if (!prRun) return { isNewPR: true, firstPR: true, improvementS: null, text: 'First recorded time for this event' };
+  const diff = totalTimeS - prRun.totalTimeS;
+  const dec = formatTimeWithUncertainty(totalTimeS, Math.max(uncertaintyS, prRun.uncertaintyS)).decimals;
+  const prTxt = formatTimeWithUncertainty(prRun.totalTimeS, Math.max(uncertaintyS, prRun.uncertaintyS)).value;
+  const d = `${diff < 0 ? '−' : '+'}${Math.abs(diff).toFixed(dec)} s vs ${prTxt}`;
+  return { isNewPR: diff < 0, firstPR: false, improvementS: -diff, text: d };
+}
+
+export function ghostFromRun(run: Run, athlete: Athlete | undefined, color: string, label: string, id = run.id): Ghost {
+  return {
+    id,
+    label,
+    color,
+    curve: run.curve,
+    distanceM: run.event.distanceM,
+    finishTimeS: run.totalTimeS,
+    startType: run.event.startType,
+    heightM: athlete?.heightM ?? 1.75,
+  };
+}
+
+/** Runner's estimated distance at real time t since start, from the result model (M2: "model est."). */
+export function runnerDistanceAt(result: RunnerResult, setup: ClipSetup, t: number): number {
+  if (t <= 0) return setup.event.startType === 'flying' ? modelD(result.model, 'flying', t) : 0;
+  if (t <= result.totalTimeS) return modelD(result.model, setup.event.startType, t);
+  // After the finish, continue at the finish speed (only used for gap display shortly after).
+  const vEnd = result.curve[result.curve.length - 1].v;
+  return setup.event.distanceM + vEnd * (t - result.totalTimeS);
+}

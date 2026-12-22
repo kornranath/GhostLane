@@ -36,7 +36,7 @@ export interface SprintModelParams {
   vEntry?: number;
 }
 
-export type RunMethod = 'tracked' | 'model-from-total';
+export type RunMethod = 'tracked' | 'model-from-total' | 'model-from-anchors';
 
 export interface Run {
   id: string;
@@ -112,6 +112,8 @@ export interface RunnerDraft {
   /** Frame indices of the start and finish marks. */
   startFrame: number | null;
   finishFrame: number | null;
+  /** Optional extra anchors: torso crosses a line at a known distance, at this frame. */
+  anchors: { distanceM: number; frame: number }[];
   /** If true, the start/finish marks are tracker/demo suggestions not yet confirmed by the coach. */
   suggested?: boolean;
   savedRunId?: string;
@@ -123,6 +125,8 @@ export interface ClipSetup {
   /** Capture frame rate in real time (= file fps × slowMoFactor). */
   captureFps: number;
   cameraPosition: CameraPosition;
+  /** Tripod or panned. M2 ghost placement needs a tripod (calibration lines fixed in the frame). */
+  cameraKind: 'tripod' | 'pan';
   slowMoAnswered: boolean;
 }
 
