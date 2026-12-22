@@ -3,13 +3,13 @@
 Each milestone ends with `npm test` passing, `npm run build` with zero errors, and a report.
 
 ## M1 — Engine (no UI)
-- [ ] `timing`: PTS table from samples + edit list, VFR, slow-mo factor + auto-detect, uncertainty, decimals, sub-frame crossing, rVFC offset correction, frame-step seek time
-- [ ] `kinematics`: PCHIP, monotone enforcement, 100 Hz resample, Savitzky–Golay, velocity, splits, stats, plausibility flags
-- [ ] `sprintModel`: models (+fatigue, flying), LM fit, target-time solver (1 mm), PR time-scaling
-- [ ] `cameraModel`: pan model, projection round-trip (<1 cm), LM solver (L, s0, θ0, k), 1D projective map, runner-relative fallback
-- [ ] `motion`: angle-based block-matching pan estimate; edge-bias test vs raw pixel median
-- [ ] `ghost`: sampling, pre-start/post-finish, distance and time gaps
-- [ ] Tests for every acceptance item in brief §11 M1
+- [x] `timing`: PTS table from samples + edit list, VFR, slow-mo factor + auto-detect, uncertainty, decimals, sub-frame crossing, rVFC offset correction, frame-step seek time
+- [x] `kinematics`: PCHIP, monotone enforcement, 100 Hz resample, Savitzky–Golay, velocity, splits, stats, plausibility flags
+- [x] `sprintModel`: models (+fatigue, flying), LM fit, target-time solver (1 mm), PR time-scaling
+- [x] `cameraModel`: pan model, projection round-trip (<1 cm), LM solver (L, s0, θ0, k), 1D projective map, runner-relative fallback
+- [x] `motion`: angle-based block-matching pan estimate; edge-bias test vs raw pixel median
+- [x] `ghost`: sampling, pre-start/post-finish, distance and time gaps
+- [x] Tests for every acceptance item in brief §11 M1
 
 ## M2 — Vertical slice (desktop and phone)
 - [ ] FrameSource interface; VideoFileSource (incremental mp4box, PTS, rVFC check, fallback); SyntheticSource (tripod 60 m, panning 100 m; 30/60/240 fps)
