@@ -106,6 +106,8 @@ export interface CalibrationLine {
   distanceM: number;
   near: { x: number; y: number };
   far: { x: number; y: number };
+  /** True once the coach placed the second end; false while `far` is missing or a starter segment. */
+  farPlaced?: boolean;
   /** Frame the line was placed on (matters for panning clips, where lines move with the camera). */
   frame?: number;
 }
@@ -133,8 +135,10 @@ export interface ClipSetup {
   /** Capture frame rate in real time (= file fps × slowMoFactor). */
   captureFps: number;
   cameraPosition: CameraPosition;
-  /** Tripod or panned. M2 ghost placement needs a tripod (calibration lines fixed in the frame). */
+  /** Still, or following the runner. 'pan' is the safe default: tracking notices a still camera itself. */
   cameraKind: 'tripod' | 'pan';
+  /** False until the coach has said which (undefined on older drafts = answered). */
+  cameraAnswered?: boolean;
   slowMoAnswered: boolean;
 }
 
@@ -145,6 +149,8 @@ export interface AnalysisDraft {
   runners: RunnerDraft[];
   calibration: CalibrationLine[];
   step: AnalysisStep;
+  /** Frames in the clip when the marks were made (frame numbers only mean something with the same table). */
+  frameCount?: number;
   updatedAt: number;
 }
 

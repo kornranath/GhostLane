@@ -1,3 +1,4 @@
+import { captureTimes } from '../../src/engine/sampling';
 import { describe, expect, it } from 'vitest';
 import { iou, pickSeed, trackRunner, type FrameDetections } from '../../src/engine/tracker';
 import { planSampling } from '../../src/engine/sampling';
@@ -131,5 +132,21 @@ describe('pan interpolation and first movement', () => {
         expect(Math.abs(s! - R.startFrame)).toBeLessThanOrEqual(1);
       }
     }
+  });
+});
+
+describe('capture times of footage with repeated frames', () => {
+  const pts = Array.from({ length: 120 }, (_, i) => i / 30);
+  const all = pts.map((_, i) => i);
+  it('25 fps stored at 30 fps: distinct frames are 40 ms apart', () => {
+    const rep = new Set(all.filter((f) => f % 6 === 5));
+    const c = captureTimes(all, pts, rep);
+    const t = [...c.values()];
+    for (let i = 1; i < t.length; i++) expect(t[i] - t[i - 1]).toBeCloseTo(0.04, 2);
+    for (const [f, v] of c) expect(Math.abs(v - pts[f])).toBeLessThan(1 / 30);
+  });
+  it('leaves ordinary footage and real pauses alone', () => {
+    for (const rep of [new Set<number>(), new Set(all.filter((f) => f >= 40 && f < 60))])
+      for (const [f, v] of captureTimes(all, pts, rep)) expect(v).toBe(pts[f]);
   });
 });

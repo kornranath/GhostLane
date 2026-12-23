@@ -1,6 +1,6 @@
 // Main-thread side of the vision worker: one request at a time, promise per request.
 
-import type { Detection } from '../engine/tracker';
+import type { Box, Detection } from '../engine/tracker';
 import type { GrayImage } from '../engine/motion';
 import { DEFAULT_ASSETS, type VisionAssets, type VisionErrorCode, type VisionRequest, type VisionResponse } from './protocol';
 
@@ -50,8 +50,12 @@ export class VisionClient {
     return client;
   }
 
-  /** Detect people in a frame. Takes ownership of the bitmap (transferred to the worker). */
-  detect(frame: number, bitmap: ImageBitmap, grayDownscale: number, tiles = true): Promise<{ dets: Detection[]; gray: GrayImage; ms: number }> {
+  /**
+   * Detect people in a frame. Takes ownership of the bitmap (transferred to the worker). With `rois` only
+   * those windows are searched, each magnified to the detector's full input: far better on small runners in a
+   * crowd than the whole frame, and faster. An empty list skips detection (background frame only).
+   */
+  detect(frame: number, bitmap: ImageBitmap, grayDownscale: number, tiles = true, rois?: Box[]): Promise<{ dets: Detection[]; gray: GrayImage | null; ms: number }> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, {
@@ -62,7 +66,7 @@ export class VisionClient {
         },
         reject,
       });
-      this.worker.postMessage({ id, type: 'detect', frame, bitmap, grayDownscale, tiles } satisfies VisionRequest, [bitmap]);
+      this.worker.postMessage({ id, type: 'detect', frame, bitmap, grayDownscale, tiles, rois } satisfies VisionRequest, [bitmap]);
     });
   }
 

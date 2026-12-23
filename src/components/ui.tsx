@@ -40,11 +40,11 @@ export function Section({ title, children, right }: { title: string; children: R
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: ReactNode }) {
   return (
-    <label className="mb-3 block">
+    <div className="mb-3 block">
       <span className="micro mb-1 block">{label}</span>
       {children}
       {hint && <span className="mt-1 block text-xs text-muted">{hint}</span>}
-    </label>
+    </div>
   );
 }
 

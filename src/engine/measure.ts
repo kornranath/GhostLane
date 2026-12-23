@@ -3,17 +3,20 @@
 // Distance mapping, best first:
 //   1. tripod + ≥3 placed lines  → exact 1D projective map along the runner's lane
 //   2. tripod or pan             → camera model least squares (anchors hard, upright heights soft, priors)
+//      A panning camera with a solved path uses the full 3D camera (trackCamera.ts); without one, the 1D pan model.
 //   3. pan estimation failed     → runner-relative fallback, rescaled through every anchor
 // Event times: first movement = midpoint of the frame interval before the first moving frame (unbiased);
 // line crossings are sub-frame interpolated from the torso's mapped position.
 
 import type { CalibrationLine, ClipSetup, Confidence, CurvePoint, SprintModelParams } from '../types';
 import { fitProjective1D, runnerRelativeDistance, sFromScreenX, solveCamera, type AnchorObservation, type CameraParams, type CameraSolveResult, type HeightObservation } from './cameraModel';
-import { buildTorsoSeries, mergeKeyframes, type KeyframeEdits, type TorsoSeries } from './keyframes';
+import { buildTorsoSeries, mergeKeyframes, rejectOutliers, type KeyframeEdits, type TorsoSample, type TorsoSeries } from './keyframes';
 import { computeSplits, enforceMonotone, pchip, plausibilityFlags, runStats, sampleCurve, savitzkyGolay, splitDistances, type RunStats, type Split } from './kinematics';
 import { fitSprintModel, modelV } from './sprintModel';
 import { combineUncertainty, findCrossing, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from './timing';
-import { panAt, type TrackingData } from './trackingPipeline';
+import { START_TORSO_M, START_TORSO_SIGMA_M, isStub, solveTrackCamera, type TorsoMark, type TrackCamera, type TrackCameraInput, type TrackCameraResult } from './trackCamera';
+import { I3 } from './cameraPath';
+import { panAt, type PoseSample, type TrackingData } from './trackingPipeline';
 
 export type MappingKind = 'projective-lines' | 'camera-tripod' | 'camera-pan' | 'runner-relative';
 
@@ -31,6 +34,10 @@ export interface MeasureInput {
   athleteHeightM: number;
   f: number;
   cx: number;
+  /** Frame height in pixels (default: 16:9). */
+  height?: number;
+  /** Let the camera solve lean weakly on the shape every sprint from rest has (default true). */
+  sprintPrior?: boolean;
   /** Upright box height ÷ standing height (default 0.9). */
   postureFactor?: number;
 }
@@ -57,24 +64,54 @@ export interface MeasuredRun {
   anchorTimes: { distanceM: number; tS: number }[];
   confidence: Confidence;
   camera: CameraParams | null;
+  /** The 3D camera, for drawing on the ground: solved for panning clips and, when lines are drawn, tripods. */
+  trackCamera: TrackCamera | null;
   solve: Pick<CameraSolveResult, 'anchorRmsM' | 'heightRmsRel'> | null;
   trackCoverage: number;
   /** Largest 1σ distance uncertainty along the run from the camera solve (0 for exact line maps). */
   distanceSigmaM: number;
+  /** 'model est.' when a typical sprint speed curve, not only the picture, decided the splits and speeds. */
+  splitLabel: 'tracked' | 'model est.';
+  /** Largest change of a 10 m split caused by the sprint-curve prior, seconds (null when it was not used). */
+  priorShiftS: number | null;
   warnings: string[];
 }
 
 const lineX = (l: CalibrationLine) => (Number.isFinite(l.far.x) ? 0.5 * (l.near.x + l.far.x) : l.near.x);
 
+/** A prior that moves any 10 m split by more than this has decided the result: say so. */
+const PRIOR_SHIFT_LIMIT_S = 0.03;
+
 export function measureRun(inp: MeasureInput): MeasuredRun | null {
+  const run = measureOnce(inp);
+  if (!run || run.mapping !== 'camera-pan' || !run.trackCamera || inp.sprintPrior === false || inp.setup.event.startType === 'flying') return run;
+  const bare = measureOnce({ ...inp, sprintPrior: false });
+  let shift = bare && bare.mapping === run.mapping ? 0 : Infinity;
+  if (bare) {
+    for (const s of run.splits) {
+      const b = bare.splits.find((x) => Math.abs(x.distanceM - s.distanceM) < 1e-6);
+      if (Math.abs(s.distanceM % 10) < 1e-6) shift = Math.max(shift, b ? Math.abs(b.timeS - s.timeS) : Infinity);
+    }
+  }
+  run.priorShiftS = shift;
+  if (shift > PRIOR_SHIFT_LIMIT_S) {
+    run.splitLabel = 'model est.';
+    run.confidence = 'low';
+    run.warnings.push('The marked lines alone do not pin down the middle of the race, so splits and speeds are model est.: they lean on a typical sprint speed curve. Tap one more line of known distance to measure them.');
+  }
+  return run;
+}
+
+function measureOnce(inp: MeasureInput): MeasuredRun | null {
   const { setup, tracking, pts } = inp;
   const slow = setup.slowMoFactor;
   const D = setup.event.distanceM;
   const st = setup.event.startType;
   const warnings: string[] = [];
-  const merged = mergeKeyframes(tracking.points, inp.edits, inp.frameTime);
-  const series = buildTorsoSeries(merged);
-  if (!series) return null;
+  let merged = mergeKeyframes(tracking.points, inp.edits, inp.frameTime);
+  const all = buildTorsoSeries(merged);
+  if (!all) return null;
+  let series = all;
   const vt = (f: number) => inp.frameTime(f);
   const frameMid = (f: number) => 0.5 * (vt(Math.max(0, f - 1)) + vt(f));
   const panOf = (tVideo: number) => (tracking.panStatus === 'tripod' ? 0 : panAt(tracking.pans, tVideo).pan);
@@ -107,11 +144,21 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   let camera: CameraParams | null = null;
   let solve: MeasuredRun['solve'] = null;
   let solveConfidence: Confidence = 'high';
-  let sigmaS: ((x: number, pan: number) => number) | null = null;
+  let sigmaS: ((s: TorsoSample) => number) | null = null;
   const t0Guess = frameMid(inp.startFrame);
   const distinctLines = new Set(lines.map((l) => l.distanceM));
 
-  if (tracking.panStatus === 'tripod' && distinctLines.size >= 3) {
+  const ground = solveGround(inp, merged, all, lines, t0Guess);
+  if (tracking.panStatus === 'pan' && ground) {
+    mapping = 'camera-pan';
+    solveConfidence = ground.confidence;
+    sigmaS = (s) => ground.sigmaS(s.t, s.x, s.y);
+    const at = (s: { t: number; x: number; y: number }) => ground.camera.distanceOf(s.x, s.y, s.t, inp.athleteHeightM);
+    // A box that swallowed a neighbour or lost its legs jumps by metres; the runner cannot.
+    merged = rejectOutliers(merged, at, slow);
+    series = buildTorsoSeries(merged) ?? all;
+    sOf = (t) => ground.camera.distanceOf(series.x(t), series.y(t), t, inp.athleteHeightM);
+  } else if (tracking.panStatus === 'tripod' && distinctLines.size >= 3) {
     mapping = 'projective-lines';
     const map = fitProjective1D(lines.map((l) => ({ s: l.distanceM, x: lineX(l) })));
     sOf = (t) => map.toS(series.x(t));
@@ -139,7 +186,7 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
       camera = res.cam;
       solve = { anchorRmsM: res.anchorRmsM, heightRmsRel: res.heightRmsRel };
       solveConfidence = res.confidence;
-      sigmaS = res.sigmaS;
+      sigmaS = (s) => res.sigmaS(s.x, panOf(s.t));
       mapping = tracking.panStatus === 'tripod' ? 'camera-tripod' : 'camera-pan';
       const cam = res.cam;
       sOf = (t) => sFromScreenX(cam, series.x(t), panOf(t));
@@ -155,12 +202,22 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   }
 
   // ---------- Events ----------
-  const analysed = merged.map((s) => s.t);
+  // Where the runner was on each analysed frame: placed by the frame's own camera, timed by when it was taken.
+  const seen = merged.map((s) => ({ t: s.tc, d: sOf(s.t) }));
   const crossingTime = (distanceM: number, nearFrame: number): number | null => {
     const tn = vt(nearFrame);
-    const near = analysed.filter((t) => Math.abs(t - tn) <= 0.35 * slow);
+    const near = seen.filter((p) => Math.abs(p.t - tn) <= 0.35 * slow);
     if (near.length < 2) return null;
-    return findCrossing(near.map((t) => ({ t, a: sOf(t) - distanceM })));
+    const c = findCrossing(near.map((p) => ({ t: p.t, a: p.d - distanceM })));
+    if (c === null || !ground || mapping !== 'camera-pan') return c;
+    // Real boxes jitter by several pixels: over ±0.2 s the speed is constant, so use a line through all of them.
+    const local = near.filter((p) => Math.abs(p.t - c) <= 0.2 * slow).map((p) => ({ t: p.t - c, d: p.d - distanceM }));
+    if (local.filter((p) => p.t < 0).length < 2 || local.filter((p) => p.t > 0).length < 2) return c;
+    const mt = local.reduce((a, p) => a + p.t, 0) / local.length;
+    const md = local.reduce((a, p) => a + p.d, 0) / local.length;
+    const v = local.reduce((a, p) => a + (p.t - mt) * (p.d - md), 0) / local.reduce((a, p) => a + (p.t - mt) ** 2, 0);
+    const x = mt - md / v;
+    return v > 0 && Math.abs(x) <= 0.1 * slow ? c + x : c;
   };
   let t0: number;
   if (st === 'flying') {
@@ -177,7 +234,7 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   const anchorTimes: { distanceM: number; tS: number }[] = [];
   for (const d of [...anchorDistances].filter((d) => d > 0 && d < D)) {
     const nearF = inp.anchors.find((a) => Math.abs(a.distanceM - d) < 1e-6)?.frame ?? lineFor(d)?.frame ?? null;
-    const guess = nearF ?? estimateFrameAt(sOf, analysed, d, pts);
+    const guess = nearF ?? estimateFrameAt(seen, d, pts);
     if (guess === null) continue;
     const c = crossingTime(d, guess);
     if (c !== null) anchorTimes.push({ distanceM: d, tS: (c - t0) / slow });
@@ -188,8 +245,11 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   // the start and finish is an interior estimate, not a noisy filter edge.
   const lo = t0 - 1.0 * slow;
   const hi = tF + 1.0 * slow;
-  const raw = merged.filter((s) => s.t >= lo && s.t <= hi).map((s) => ({ t: (s.t - t0) / slow, d: sOf(s.t) }));
+  const raw = seen.filter((p) => p.t >= lo && p.t <= hi).map((p) => ({ t: (p.t - t0) / slow, d: p.d }));
   if (raw.length < 4) return null;
+  // Not tracked up to the marks: the marks themselves say where the runner was.
+  if (raw[0].t > 0.15) raw.unshift({ t: 0, d: st === 'flying' || !ground ? 0 : START_TORSO_M });
+  if (raw[raw.length - 1].t < T - 0.02) raw.push({ t: T, d: D });
   const curveSm = smoothCurve(raw, T, D);
   const fitPts = raw.filter((p) => p.t >= 0 && p.t <= T);
   const d0 = curveSm[0].d;
@@ -228,14 +288,14 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   if (flags.length) warnings.push(`Physically implausible values at ${flags.length} points (speed > 13 m/s or |a| > 10 m/s²): check the torso keyframes.`);
 
   // ---------- Confidence ----------
-  const baseFrames = tracking.pans.length ? tracking.pans.map((p) => p.frame) : tracking.framesAnalysed;
+  const baseFrames = tracking.framesAnalysed.length ? tracking.framesAnalysed : tracking.pans.map((p) => p.frame);
   const inRange = baseFrames.filter((f) => vt(f) >= t0 && vt(f) <= tF);
   const trackedSet = new Set(merged.map((s) => s.frame));
   const trackCoverage = inRange.length ? inRange.filter((f) => trackedSet.has(f)).length / inRange.length : 0;
   let distanceSigmaM = 0;
   if (sigmaS) {
     const sig = sigmaS;
-    for (const s of merged) if (s.t >= t0 && s.t <= tF) distanceSigmaM = Math.max(distanceSigmaM, sig(s.x, panOf(s.t)));
+    for (const s of merged) if (s.t >= t0 && s.t <= tF) distanceSigmaM = Math.max(distanceSigmaM, sig(s));
   }
   const rank: Record<Confidence, number> = { high: 2, medium: 1, low: 0 };
   let conf = 2;
@@ -269,16 +329,77 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
     anchorTimes,
     confidence,
     camera,
+    trackCamera: ground?.camera ?? null,
     solve,
     trackCoverage,
     distanceSigmaM,
+    splitLabel: 'tracked',
+    priorShiftS: null,
     warnings,
   };
 }
 
-function estimateFrameAt(sOf: (t: number) => number, analysed: number[], d: number, pts: readonly number[]): number | null {
-  for (let i = 1; i < analysed.length; i++) {
-    if (sOf(analysed[i - 1]) < d && sOf(analysed[i]) >= d) return pts.findIndex((p) => p >= analysed[i]);
+/** Results of the 3D camera solve per clip: it takes a fraction of a second and the same inputs come back on every redraw. */
+const solved = new WeakMap<TrackingData, Map<string, TrackCameraResult | null>>();
+
+function solveGround(inp: MeasureInput, merged: readonly TorsoSample[], series: TorsoSeries, lines: readonly CalibrationLine[], t0: number): TrackCameraResult | null {
+  const { tracking, setup } = inp;
+  const D = setup.event.distanceM;
+  const slow = setup.slowMoFactor;
+  const fromRest = setup.event.startType !== 'flying';
+  let poses: readonly PoseSample[];
+  if (tracking.panStatus === 'pan') poses = tracking.poses;
+  else if (tracking.panStatus === 'tripod' && new Set(lines.filter((l) => !isStub(l)).map((l) => l.distanceM)).size >= 2) poses = [{ frame: 0, t: 0, R: I3, f: inp.f }];
+  else return null;
+  if (!poses.length) return null;
+
+  const mid = (f: number) => 0.5 * (inp.frameTime(Math.max(0, f - 1)) + inp.frameTime(f));
+  const tF = mid(inp.finishFrame);
+  const hasLine = (d: number) => lines.some((l) => Math.abs(l.distanceM - d) < 1e-6);
+  const covered = (t: number) => merged.some((s) => Math.abs(s.t - t) <= 0.15 * slow);
+  const marks: TorsoMark[] = [];
+  const mark = (t: number, distanceM: number, sigmaM: number) => {
+    if (covered(t)) marks.push({ t, x: series.x(t), y: series.y(t), distanceM, sigmaM });
+  };
+  if (fromRest) mark(t0, START_TORSO_M, START_TORSO_SIGMA_M);
+  else if (!hasLine(0)) mark(t0, 0, 0.2);
+  // The coach's finish frame puts the torso on the line to within about half a frame of running; the crossing
+  // itself is then read from the track, sub-frame.
+  mark(tF, D, Math.hypot(0.15, (0.5 * 12 * localFrameInterval(inp.pts, inp.finishFrame)) / slow));
+  for (const a of inp.anchors) if (a.distanceM > 0 && a.distanceM < D && !hasLine(a.distanceM)) mark(mid(a.frame), a.distanceM, 0.2);
+
+  const input: TrackCameraInput = {
+    poses,
+    k1: tracking.panStatus === 'pan' ? (tracking.k1 ?? 0) : 0,
+    width: 2 * inp.cx,
+    height: inp.height ?? (2 * inp.cx * 9) / 16,
+    lines,
+    points: merged
+      .filter((s) => s.t >= t0 - 0.3 * slow && s.t <= tF + 0.5 * slow)
+      .map((s) => ({ t: s.t, tRel: (s.tc - t0) / slow, torso: { x: s.x, y: s.y }, footY: s.footY, boxTop: s.top, h: s.h })),
+    athleteHeightM: inp.athleteHeightM,
+    startM: 0,
+    finishM: D,
+    marks,
+    sprintTimeS: fromRest && inp.sprintPrior !== false ? (tF - t0) / slow : null,
+    uprightAfterS: fromRest ? 1.5 : 0,
+  };
+  const { poses: _poses, ...rest } = input;
+  const key = JSON.stringify([rest, inp.f]);
+  let byKey = solved.get(tracking);
+  if (!byKey) solved.set(tracking, (byKey = new Map()));
+  let res = byKey.get(key);
+  if (res === undefined) {
+    res = solveTrackCamera(input);
+    if (byKey.size >= 8) byKey.delete(byKey.keys().next().value!);
+    byKey.set(key, res);
+  }
+  return res;
+}
+
+function estimateFrameAt(seen: readonly { t: number; d: number }[], d: number, pts: readonly number[]): number | null {
+  for (let i = 1; i < seen.length; i++) {
+    if (seen[i - 1].d < d && seen[i].d >= d) return pts.findIndex((p) => p >= seen[i].t);
   }
   return null;
 }

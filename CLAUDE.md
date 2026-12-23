@@ -25,26 +25,35 @@ src/
     sprintModel.ts mono-exponential (+ fatigue, flying) models, LM fit, target solver, PR time-scaling
     cameraModel.ts pan-camera model, LM solver (+ per-clip posture factor, parameter covariance → distance σ),
                   s↔screen projection, 1D projective map, runner-relative fallback
-    motion.ts     background pan estimation (block matching → angles → robust median; predicted search offset)
+    egoMotion.ts  background motion between two frames: corners → pyramidal LK → RANSAC similarity; masks on-screen
+                  graphics, does not lock onto followed runners; bootstrapMotion for a clip that starts mid-pan
+    cameraPath.ts whole-clip bundle adjustment: rotation + focal length per frame, one radial lens term k1
+    trackCamera.ts 3D camera on the track (s along, y sideways, z up) from tapped line segments + the runner's
+                  straight lane; project / groundAt / distanceOf / sigmaS; poseAt
+    motion.ts     older block-matching pan estimate (GrayImage, toGray; the 1D fallback path)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
-    tracker.ts    detection association (IoU + size + kit colour, seed-anchored colour, ambiguity skip)
+    follower.ts   follows one runner: robust motion fit in background-stabilised coordinates, position + colour +
+                  size + lane; tracker.ts wraps it for offline association
+    laneGuide.ts  the runner's lane as a plane through the camera: rejects neighbours in the same kit
     sampling.ts   adaptive frame plan (≈18 Hz real time; every frame ±0.25 s around start/finish/anchors; 1 s margins)
     keyframes.ts  tracked points + coach edits (manual / deleted) → PCHIP torso series
     colour.ts     kit colour signature from RGBA pixels
-    trackingPipeline.ts provider-driven tracking run (detections + pan keyframe graph) → TrackingData; first-movement suggestion
+    trackingPipeline.ts two passes: camera over the whole range in time order, then the runner outwards from the tap
+                  (search windows, up to three looks) → TrackingData (poses, k1, points); first-movement suggestion
     measure.ts    TrackingData + lines + marks → distance map (projective / camera tripod / camera pan / runner-relative),
                   events, curve, splits, confidence
   vision/       vision.worker.ts (MediaPipe ObjectDetector + PoseLandmarker, GPU→CPU, tiles, per-person pose crops,
                 gray frames), visionClient (promise API), providers (video via worker; synthetic demo), protocol
-  sources/      FrameSource interface; mp4Pts (incremental mp4box read); VideoFileSource (PTS table, rVFC
-                offset check, observed-timing fallback); syntheticScene (pure geometry + ground truth);
+  sources/      FrameSource interface; mp4Pts (incremental mp4box read; fragmented MP4 read directly from moof/trun); VideoFileSource (PTS table, rVFC
+                offset check, observed-timing fallback, cannotShow); syntheticScene (pure geometry + ground truth);
                 syntheticRender (DOM-free canvas drawing, also used in Node tests via @napi-rs/canvas);
                 syntheticDetections (true boxes + detector-like noise); SyntheticSource (virtual clock).
                 Demo fingerprints carry DEMO_SCENE_VERSION.
   storage/      IndexedDB via idb: schema v2 (v2 adds `tracks`: per-clip tracking cache), migrations,
                 delete-athlete cascade (runs, PRs, tracks, seeds/keyframes), demo cleanup
-  render/       paceLineGeometry (pure); ghostRig (canvas: pace line, calibration handles, loupe, tracking overlay)
+  render/       paceLineGeometry, groundGhost, trackOverlay (pure); ghostRig (canvas: pace line, calibration handles, loupe, tracking overlay)
   state/        analysis (pure: marks → time, ±, model curve; tracked results via measure; PR comparison; Run record);
+                lines (two-tap line placement, "what next" prompt); regrid (drafts made on a guessed frame grid);
                 demo (seed squad + PRs, demo drafts); useSquad (IndexedDB-backed squad hook)
   components/   UI: VideoStage (zoom/pan/handles/loupe/seed tap/torso edit), Transport, AnalysePanel, TrackPanel,
                 LinesEditor, GhostPanel, ResultsPanel, SpeedChart, SquadDialog, FilmingGuide, ui primitives.
@@ -94,11 +103,16 @@ tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied foo
   height Z with `x = cx + f·xc / (zc·cos p + (h_cam − Z)·sin p)`. M3 estimates pitch per keyframe but the
   projection does not use it: measured on the pan demo (1.6 m camera, p ≈ 0.06) the effect on the torso
   point is ~0.15%, below the other error sources. Revisit if real footage from high stands shows bias.
+- **Broadcast lenses:** on the 25 fps broadcast clip the camera path alone leaves the focal length uncertain (the
+  track solve corrects it by ~1.6×), so with only start and finish lines the mid-race distance carries ±1.3 m (1σ).
+- **Chrome cannot show the last frame of each fragment** of a fragmented MP4 (it shows the next one). Tracking skips
+  such frames (`cannotShow`); a coach marking exactly there is one frame late.
+- **Bending lanes:** the lane guide and trackCamera assume a straight lane (100 m / 60 m).
 - **Runner-relative fallback on a following pan** under-measures distance (runner stays centred); the anchor
   rescale then carries the result. Confidence is capped (medium with ≥3 lines, else low).
-- **Pan with start and finish lines only:** the camera distance then rests on box heights, which swing
-  ±7% with the stride. Totals stay within a frame, but distances carry ±~1 m (1σ, reported) and the run is
-  labelled low confidence. Each extra visible mark fixes it (pan demo with 30/60 m marks: ±0.02 m).
+- **Pan with start and finish lines only:** the lines do not fully pin down the middle of the race. Totals are
+  unaffected. A weak typical-sprint-shape prior fills in; if it moves any 10 m split by more than its limit
+  (measure.ts), splits and speeds are labelled `model est.`, low confidence. One more tapped line fixes it.
 
 ## Design tokens
 
@@ -156,11 +170,28 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
    rendered pixels). Real-footage detection is covered by the fixture test.
 15. **Detection on small runners:** full frame + 6 overlapping tiles for frames ≥ 900 px wide, NMS-merged;
    pose runs on a crop around each person (MediaPipe's full-frame pose misses 40 px people).
-16. **Ghost on panning clips moves to M4** (it needs the camera model in the renderer); gaps already work.
+16. **Panning clips need both ends of each painted line** (two taps). A single x is not enough from a stand: the torso
+   is ~1 m above the paint, which shifts it by metres on the ground. The pace-line ghost now works on panning
+   clips through the solved camera (earlier than M4), with an edge arrow when it is out of shot.
 17. **MediaPipe's usage metrics are blocked.** MediaPipe Tasks 1.5.0 posts performance/usage metrics (not images)
    to `odml.pa.googleapis.com` every minute and on task close, with no option to turn it off. That breaks
    invariant 1, so `vision.worker.ts` replaces `fetch` with one that refuses anything but this app's origin.
    Only run MediaPipe inside that worker, and re-check with `tests/e2e/vision.spec.ts` when upgrading it.
+
+18. **The brief's yaw-only, fixed 67° camera (§4.4) is replaced for panning clips** by a full rotation + zoom + lens
+   model. Real clips pan, tilt and zoom (8°→28° and 11°→25° field of view); the yaw model could not follow them.
+   The yaw-only solver stays as the fallback and for tripods.
+19. **Identity uses the lane, not only IoU + size + colour** (§4.2): neighbours wear the same kit and overlap.
+20. **The coach's finish frame softly constrains the camera solve** (about half a frame of running).
+
+## Real-footage results (start and finish lines only; clips are git-ignored)
+
+| Clip | Coverage | Total | Reference | 10 m splits |
+|---|---|---|---|---|
+| Broadcast 100 m, 25 fps | 0.90–0.95 | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.05 s of the official laser splits (0.13 s without the shape prior) |
+| Stand video 100 m, 29.97 fps | 0.95–0.98 | 10.82 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference |
+
+The broadcast clip was used during development, so it is not a blind test. Detections vary slightly between runs (GPU).
 
 ## Testing notes
 
@@ -172,6 +203,9 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
   when footage or models are missing.
 - `tests/e2e/vision.spec.ts` starts both real models in the built worker (GPU preferred, and CPU), runs one
   frame, closes them and asserts no request leaves the origin. It makes no accuracy claim.
+- `fixture.spec.ts` also plays the coach on each clip: opens the file, marks, taps the runner and the lines with real
+  mouse clicks, tracks, reads the result. Run it after touching VideoStage or layout: the demo is a canvas and
+  hid a CSS bug that made taps on real videos miss.
 - E2E uses its own preview port (4183, never reused): Vite's default 4173 may belong to another project.
 - M3 accuracy targets: `tests/engine/m3Accuracy.test.ts` renders real frames with @napi-rs/canvas for pan
   estimation (~30 s). Do not loosen its bounds; report instead.

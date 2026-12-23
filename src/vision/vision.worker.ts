@@ -96,7 +96,7 @@ async function init(id: number, req: Extract<VisionRequest, { type: 'init' }>) {
 }
 
 /** Person boxes from the full frame plus overlapping tiles (small, distant runners), merged by NMS. */
-function detectPeople(bitmap: ImageBitmap, tiles: boolean): { box: Box; score: number }[] {
+function detectPeople(bitmap: ImageBitmap, tiles: boolean, rois?: Box[]): { box: Box; score: number }[] {
   const W = bitmap.width;
   const H = bitmap.height;
   const found: { box: Box; score: number }[] = [];
@@ -115,8 +115,14 @@ function detectPeople(bitmap: ImageBitmap, tiles: boolean): { box: Box; score: n
       found.push({ box: { x: sx + b.originX, y: sy + b.originY, w: b.width, h: b.height }, score: d.categories[0]?.score ?? 0 });
     }
   };
-  run(0, 0, W, H);
-  if (tiles && W >= 900) {
+  if (rois) {
+    for (const r of rois) {
+      const sw = Math.min(W, Math.max(48, Math.round(r.w)));
+      const sh = Math.min(H, Math.max(48, Math.round(r.h)));
+      run(Math.round(Math.max(0, Math.min(W - sw, r.x))), Math.round(Math.max(0, Math.min(H - sh, r.y))), sw, sh);
+    }
+  } else run(0, 0, W, H);
+  if (!rois && tiles && W >= 900) {
     const tw = Math.round(W * 0.42);
     const th = Math.round(H * 0.6);
     for (const fx of [0, 0.29, 0.58]) for (const fy of [0, 0.4]) run(Math.round(fx * W), Math.round(fy * H), Math.min(tw, W - Math.round(fx * W)), Math.min(th, H - Math.round(fy * H)));
@@ -138,7 +144,7 @@ function detectPeople(bitmap: ImageBitmap, tiles: boolean): { box: Box; score: n
 const TORSO = [11, 12, 23, 24];
 const FEET = [27, 28, 29, 30, 31, 32];
 
-function poseAndColour(bitmap: ImageBitmap, p: { box: Box; score: number }): Detection {
+function poseAndColour(bitmap: ImageBitmap, p: { box: Box; score: number }, withPose: boolean): Detection {
   const m = 0.2;
   const cx0 = Math.max(0, p.box.x - m * p.box.w);
   const cy0 = Math.max(0, p.box.y - m * 0.5 * p.box.h);
@@ -152,17 +158,20 @@ function poseAndColour(bitmap: ImageBitmap, p: { box: Box; score: number }): Det
   cropCtx.drawImage(bitmap, cx0, cy0, cw, ch, 0, 0, w, h);
   const det: Detection = { box: p.box, score: p.score };
   try {
-    const r = pose!.detect(cropCanvas);
-    const lm = r.landmarks[0];
+    const lm = withPose ? pose!.detect(cropCanvas).landmarks[0] : undefined;
     if (lm) {
       const toFrame = (l: { x: number; y: number }) => ({ x: cx0 + l.x * cw, y: cy0 + l.y * ch });
       const torso = TORSO.map((i) => lm[i]).filter((l) => l && (l.visibility ?? 1) > 0.3);
       if (torso.length >= 3) {
         const pts = torso.map(toFrame);
-        det.torso = { x: pts.reduce((a, q) => a + q.x, 0) / pts.length, y: pts.reduce((a, q) => a + q.y, 0) / pts.length };
+        const t = { x: pts.reduce((a, q) => a + q.x, 0) / pts.length, y: pts.reduce((a, q) => a + q.y, 0) / pts.length };
+        // The crop can contain a neighbour, or the pose can collapse: only accept a torso in the body of the box.
+        const u = (t.x - p.box.x) / p.box.w;
+        const v = (t.y - p.box.y) / p.box.h;
+        if (u > 0.12 && u < 0.88 && v > 0.12 && v < 0.68) det.torso = t;
       }
       const feet = FEET.map((i) => lm[i]).filter((l) => l && (l.visibility ?? 1) > 0.3);
-      if (feet.length) det.footY = Math.max(...feet.map((l) => toFrame(l).y));
+      if (det.torso && feet.length) det.footY = Math.max(...feet.map((l) => toFrame(l).y));
     }
   } catch {
     // Pose is optional: the tracker falls back to the box torso point.
@@ -177,10 +186,21 @@ function detect(id: number, req: Extract<VisionRequest, { type: 'detect' }>) {
   const bitmap = req.bitmap;
   try {
     if (!detector || !pose) throw new Error('Vision worker is not initialised');
-    const people = detectPeople(bitmap, req.tiles)
-      .filter((p) => p.box.h >= 12)
-      .slice(0, 8);
-    const dets = people.map((p) => poseAndColour(bitmap, p));
+    let people = detectPeople(bitmap, req.tiles, req.rois).filter((p) => p.box.h >= 12);
+    if (req.rois?.length) {
+      // Keep the people nearest the middle of the search window (where the runner is expected), not the
+      // highest scores: a spectator can easily score better.
+      const r = req.rois[0];
+      const far = (p: { box: Box }) => Math.hypot(p.box.x + p.box.w / 2 - r.x - r.w / 2, p.box.y + p.box.h / 2 - r.y - r.h / 2);
+      people = people.sort((a, b) => far(a) - far(b)).slice(0, 4);
+    } else people = people.slice(0, 24);
+    // In a search window the runner is almost always among the three people nearest its middle.
+    const dets = people.map((p, i) => poseAndColour(bitmap, p, !req.rois?.length || i < 3));
+    if (req.rois?.length) {
+      // Following the runner: the background frame is not used, and reading it back is slow.
+      post({ id, type: 'result', frame: req.frame, dets, gray: null, ms: performance.now() - t0 });
+      return;
+    }
     const ds = Math.max(1, Math.floor(req.grayDownscale));
     grayCanvas.width = Math.floor(bitmap.width / ds);
     grayCanvas.height = Math.floor(bitmap.height / ds);

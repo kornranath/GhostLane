@@ -33,6 +33,9 @@ export interface FrameSource {
   /** Exact video time of frame n (observed mode may refine this after visiting the frame). */
   frameTime(n: number): number;
   seekToFrame(n: number): Promise<void>;
+  /** True once a visit to frame n has shown that the browser displays a neighbouring frame instead (Chrome does
+   *  this for the last frame of each fragment of a fragmented MP4). */
+  cannotShow?(n: number): boolean;
   play(rate: number): void;
   pause(): void;
   isPlaying(): boolean;

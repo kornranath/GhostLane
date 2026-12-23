@@ -5,15 +5,24 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import type { FrameSource } from '../sources/FrameSource';
 import type { CalibrationLine } from '../types';
 import type { PaceLineGeometry } from '../render/paceLineGeometry';
-import { drawCalibration, drawLoupe, drawPaceLine, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
+import { drawCalibration, drawEdgeArrow, drawLoupe, drawPaceLine, drawProjectedLines, drawSeed, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
+import { placeGhost, type GroundCamera, type Rect } from '../render/groundGhost';
+import type { LineEnd, Placing, ProjectedLine } from '../state/lines';
 
 export interface StageOverlay {
   geometry: PaceLineGeometry | null;
   paceLines: PaceLineDraw[];
+  /** Ghosts drawn through a solved moving camera at video time t (used when there is no fixed geometry). */
+  ground: { camera: GroundCamera; t: number; runnerS: number | null } | null;
+  /** Lines editable on this frame. Lines tapped on another view are passed with NaN ends (indices are kept). */
   calibration: CalibrationLine[];
   showCalibration: boolean;
-  /** Index of the calibration line being placed (next tap places its near point), or null. */
-  placing: number | null;
+  /** Placed lines projected onto this frame by the solved camera (not editable here). */
+  projected?: ProjectedLine[];
+  /** The line end the next tap places, or null. */
+  placing: Placing | null;
+  /** Where the coach tapped the runner, on that frame. */
+  seedMark?: { x: number; y: number } | null;
   /** Tracking boxes and torso keyframes (M3), or null. */
   track?: TrackDraw | null;
   /** Next tap picks the runner to track. */
@@ -23,8 +32,10 @@ export interface StageOverlay {
 interface Props {
   source: FrameSource;
   overlay: StageOverlay;
-  onCalibrationChange: (lines: CalibrationLine[]) => void;
-  onPlaced: () => void;
+  /** A handle is being dragged; `final` when it is let go. */
+  onLineDrag: (line: number, end: LineEnd, p: { x: number; y: number }, final: boolean) => void;
+  /** Tap while a line is being placed. */
+  onPlace: (p: { x: number; y: number }) => void;
   onSeed?: (p: { x: number; y: number }) => void;
   /** Torso keyframe set by tap or drag at the current frame (keyframe edit mode). */
   onTorso?: (p: { x: number; y: number }) => void;
@@ -39,7 +50,7 @@ type Drag =
   | { kind: 'pan'; pointerId: number; startX: number; startY: number; panX: number; panY: number }
   | null;
 
-export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onSeed, onTorso, children }: Props) {
+export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTorso, children }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -63,6 +74,10 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onS
     el.style.top = '0';
     el.style.width = `${source.width}px`;
     el.style.height = `${source.height}px`;
+    // The CSS reset caps <video> at 100% of its parent, which would shrink it a second time: the picture would
+    // no longer match the overlay and taps would land in the wrong place.
+    el.style.maxWidth = 'none';
+    el.style.maxHeight = 'none';
     el.style.transformOrigin = '0 0';
     el.style.pointerEvents = 'none';
     el.setAttribute('aria-label', 'Clip');
@@ -120,9 +135,29 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onS
     ctx.clearRect(0, 0, w, h);
     const ov = overlayRef.current;
     const v = viewRef.current;
-    if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry, p);
+    if (ov.projected?.length) drawProjectedLines(ctx, v, ov.projected);
+    if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry.at(p.distanceM), p);
+    else if (ov.ground && ov.paceLines.length) {
+      // The part of the video that is on screen (zoomed in, that is less than the whole frame).
+      const a = toVideo(v, { x: 0, y: 0 });
+      const b = toVideo(v, { x: w, y: h });
+      const shown: Rect = { x0: Math.max(0, a.x), y0: Math.max(0, a.y), x1: Math.min(source.width, b.x), y1: Math.min(source.height, b.y) };
+      const p0 = toScreen(v, { x: shown.x0, y: shown.y0 });
+      const p1 = toScreen(v, { x: shown.x1, y: shown.y1 });
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+      ctx.clip();
+      for (const p of ov.paceLines) {
+        const g = placeGhost(ov.ground.camera, p.distanceM, ov.ground.t, p.heightM, shown, ov.ground.runnerS, 22 / v.k);
+        if (g.kind === 'mark') drawPaceLine(ctx, v, g.at, p, true);
+        else if (g.kind === 'edge') drawEdgeArrow(ctx, v, g, p);
+      }
+      ctx.restore();
+    }
     if (ov.track) drawTracking(ctx, v, ov.track);
-    if (ov.showCalibration) drawCalibration(ctx, v, ov.calibration, null);
+    if (ov.seedMark) drawSeed(ctx, v, ov.seedMark);
+    if (ov.showCalibration) drawCalibration(ctx, v, ov.calibration, ov.placing?.line ?? null, ov.placing?.end === 'far' ? loupeRef.current : null);
     if (loupeRef.current) drawLoupe(ctx, source.element, v, loupeRef.current);
   }, [source]);
   const loupeRef = useRef(loupeAt);
@@ -148,6 +183,7 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onS
     overlay.calibration.forEach((l, i) => {
       if (!Number.isFinite(l.near.x)) return;
       for (const end of ['near', 'far'] as const) {
+        if (!Number.isFinite(l[end].x)) continue;
         const s = toScreen(view, l[end]);
         const d = Math.hypot(s.x - p.x, s.y - p.y);
         if (d <= HANDLE_RADIUS + 12 && (!best || d < best.d)) best = { line: i, end, d };
@@ -210,8 +246,7 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onS
     else if (dr.kind === 'place' || dr.kind === 'seed' || dr.kind === 'torso') setLoupeAt(clampVideo(toVideo(view, p)));
     else if (dr.kind === 'handle') {
       const v = clampVideo(toVideo(view, p));
-      const lines = overlay.calibration.map((l, i) => (i === dr.line ? { ...l, [dr.end]: v } : l));
-      onCalibrationChange(lines);
+      onLineDrag(dr.line, dr.end, v, false);
       setLoupeAt(v);
     }
   };
@@ -222,13 +257,11 @@ export function VideoStage({ source, overlay, onCalibrationChange, onPlaced, onS
     const dr = drag.current;
     if (dr && dr.pointerId === e.pointerId) {
       if (dr.kind === 'place' && overlay.placing !== null) {
-        const v = clampVideo(toVideo(view, local(e)));
-        const idx = overlay.placing;
-        // Far end defaults to a short segment straight up; the coach drags it onto the painted line.
-        const far = clampVideo({ x: v.x, y: v.y - Math.max(30, source.height * 0.06) });
-        const lines = overlay.calibration.map((l, i) => (i === idx ? { ...l, near: v, far } : l));
-        onCalibrationChange(lines);
-        onPlaced();
+        onPlace(clampVideo(toVideo(view, local(e))));
+      } else if (dr.kind === 'handle') {
+        // The last drag position, not the release point: a plain tap on a handle must not move it.
+        const at = overlay.calibration[dr.line]?.[dr.end];
+        if (at) onLineDrag(dr.line, dr.end, at, true);
       } else if (dr.kind === 'seed') onSeed?.(clampVideo(toVideo(view, local(e))));
       else if (dr.kind === 'torso') onTorso?.(clampVideo(toVideo(view, local(e))));
       drag.current = null;

@@ -206,8 +206,14 @@ export class VideoFileSource implements FrameSource {
     const target = seekTimeForFrame(this.pts, i) + this.ptsOffset;
     const m = await this.presentedMediaTime(target);
     if (this.timingMode === 'observed' && m !== null) this.observed.set(i, m);
+    if (this.timingMode === 'pts-table' && m !== null && frameIndexAtTime(this.pts, m - this.ptsOffset + 0.002) !== i) this.notShown.add(i);
     this.frame = i;
     this.emit();
+  }
+
+  private readonly notShown = new Set<number>();
+  cannotShow(n: number): boolean {
+    return this.notShown.has(n);
   }
 
   play(rate: number) {

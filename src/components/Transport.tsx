@@ -7,6 +7,8 @@ interface Props {
   rate: number;
   timeLabel: string;
   markers: { frame: number; color: string; label: string }[];
+  /** Tracked stretch of the clip, with the parts where the runner was not seen. */
+  tracked?: { from: number; to: number; gaps: { from: number; to: number }[] } | null;
   onTogglePlay: () => void;
   onStep: (delta: number) => void;
   onSeek: (frame: number) => void;
@@ -15,8 +17,9 @@ interface Props {
 
 const RATES = [0.1, 0.25, 0.5, 1];
 
-export function Transport({ frame, frameCount, playing, rate, timeLabel, markers, onTogglePlay, onStep, onSeek, onRate }: Props) {
+export function Transport({ frame, frameCount, playing, rate, timeLabel, markers, tracked, onTogglePlay, onStep, onSeek, onRate }: Props) {
   const max = Math.max(0, frameCount - 1);
+  const span = (from: number, to: number) => ({ left: `${(100 * from) / Math.max(1, max)}%`, width: `${(100 * (to - from)) / Math.max(1, max)}%` });
   return (
     <div className="transport border-t border-line bg-panel px-2 py-1.5">
       <div className="relative mx-1 h-6">
@@ -30,6 +33,14 @@ export function Transport({ frame, frameCount, playing, rate, timeLabel, markers
           onChange={(e) => onSeek(Number(e.target.value))}
           className="absolute inset-0 w-full"
         />
+        {tracked && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1" data-testid="track-strip">
+            <span className="absolute h-1 bg-ghost1/70" title="Runner tracked" style={span(tracked.from, tracked.to)} />
+            {tracked.gaps.map((g) => (
+              <span key={g.from} className="absolute h-1 bg-ghost2" title="Runner not seen" style={span(g.from, g.to)} />
+            ))}
+          </div>
+        )}
         {markers.map((m, i) => (
           <span
             key={i}

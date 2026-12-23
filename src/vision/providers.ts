@@ -2,34 +2,57 @@
 // demo (ground-truth boxes with detector-like noise; pan from the real rendered pixels).
 
 import type { TrackingProvider } from '../engine/trackingPipeline';
-import type { Detection } from '../engine/tracker';
-import { toGray, type GrayImage } from '../engine/motion';
+import type { Box } from '../engine/tracker';
+import { toGray } from '../engine/motion';
 import type { FrameSource } from '../sources/FrameSource';
 import type { SyntheticScene } from '../sources/syntheticScene';
 import { renderSyntheticFrame } from '../sources/syntheticRender';
 import { syntheticDetections, REALISTIC_NOISE } from '../sources/syntheticDetections';
 import type { VisionClient } from './visionClient';
 
-/** Gray downscale so pan estimation runs on ~320 px wide frames whatever the source resolution. */
-export const grayDownscaleFor = (width: number) => Math.max(1, Math.round(width / 320));
+/** Gray downscale so camera motion is measured on ~640 px wide frames whatever the source resolution. */
+export const grayDownscaleFor = (width: number) => Math.max(1, Math.round(width / 640));
 
-export function videoProvider(source: FrameSource, client: VisionClient): TrackingProvider & { lastMs: () => number } {
+export function videoProvider(source: FrameSource, client: VisionClient): TrackingProvider & { lastMs: () => number; dispose: () => void } {
   const ds = grayDownscaleFor(source.width);
-  let cache: { frame: number; dets: Detection[]; gray: GrayImage } | null = null;
   let lastMs = 0;
-  const get = async (frame: number) => {
-    if (cache?.frame === frame) return cache;
-    await source.seekToFrame(frame);
-    const bitmap = await createImageBitmap(source.element);
-    const r = await client.detect(frame, bitmap, ds);
+  // Decoded frames kept briefly: a second look needs no second seek, and the next frame is decoded while the
+  // current one is being analysed. Seeks are chained because a video element does one at a time.
+  const held = new Map<number, Promise<ImageBitmap>>();
+  let chain: Promise<unknown> = Promise.resolve();
+  const frame = (n: number): Promise<ImageBitmap> => {
+    let b = held.get(n);
+    if (!b) {
+      b = chain.then(async () => {
+        await source.seekToFrame(n);
+        return createImageBitmap(source.element);
+      });
+      chain = b.catch(() => undefined);
+      held.set(n, b);
+      while (held.size > 3) {
+        const [k, old] = held.entries().next().value!;
+        held.delete(k);
+        old.then((x) => x.close()).catch(() => undefined);
+      }
+    }
+    return b;
+  };
+  const run = async (n: number, rois?: Box[]) => {
+    const copy = await createImageBitmap(await frame(n)); // the worker takes ownership of what it is sent
+    const r = await client.detect(n, copy, ds, true, rois);
     lastMs = r.ms;
-    cache = { frame, dets: r.dets, gray: r.gray };
-    return cache;
+    return r;
   };
   return {
-    detections: async (f) => (await get(f)).dets,
-    gray: async (f) => (await get(f)).gray,
+    detections: async (f, rois) => (await run(f, rois)).dets,
+    gray: async (f) => (await run(f, [])).gray,
+    unavailable: (f) => source.cannotShow?.(f) ?? false,
+    prepare: (f) => void frame(f).catch(() => undefined),
     lastMs: () => lastMs,
+    dispose: () => {
+      for (const b of held.values()) b.then((x) => x.close()).catch(() => undefined);
+      held.clear();
+    },
   };
 }
 

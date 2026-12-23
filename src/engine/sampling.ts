@@ -24,6 +24,43 @@ export interface SamplingOptions {
  * @param slowMo slow-motion factor (real time = video time / slowMo)
  * @param events frames of the start, finish and anchors (dense sampling around each)
  */
+/**
+ * When each frame was really captured, for footage with repeated frames (25 fps broadcast stored at 30 fps
+ * repeats every sixth). The file's timestamps then advance unevenly compared with the action: by up to a frame,
+ * 0.4 m for a sprinter. The distinct frames were captured evenly, so their times are fitted locally as a
+ * straight line. A real pause (longer than a frame or two) does not fit a line and keeps its timestamps.
+ */
+export function captureTimes(frames: readonly number[], pts: readonly number[], repeated: ReadonlySet<number>): Map<number, number> {
+  const out = new Map<number, number>();
+  const u = frames.filter((f) => !repeated.has(f));
+  const HALF = 12;
+  u.forEach((f, i) => {
+    out.set(f, pts[f]);
+    const lo = Math.max(0, i - HALF);
+    const hi = Math.min(u.length - 1, i + HALF);
+    const n = hi - lo + 1;
+    const span = frames.filter((q) => q > u[lo] && q < u[hi] && repeated.has(q)).length;
+    if (n < 8 || span < 2) return;
+    let mi = 0;
+    let mt = 0;
+    for (let k = lo; k <= hi; k++) {
+      mi += k / n;
+      mt += pts[u[k]] / n;
+    }
+    let sii = 0;
+    let sit = 0;
+    for (let k = lo; k <= hi; k++) {
+      sii += (k - mi) ** 2;
+      sit += (k - mi) * (pts[u[k]] - mt);
+    }
+    const slope = sit / sii;
+    const gap = (pts[u[hi]] - pts[u[lo]]) / Math.max(1, u[hi] - u[lo]); // one stored frame
+    for (let k = lo; k <= hi; k++) if (Math.abs(mt + slope * (k - mi) - pts[u[k]]) > 1.05 * gap) return;
+    out.set(f, mt + slope * (i - mi));
+  });
+  return out;
+}
+
 export function planSampling(pts: readonly number[], slowMo: number, events: readonly number[], opts: SamplingOptions = {}): SamplingPlan {
   if (pts.length === 0 || events.length === 0) return { frames: [], keyframes: [] };
   const baseHz = opts.baseHz ?? 18;

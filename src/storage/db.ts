@@ -5,6 +5,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { AnalysisDraft, Athlete, EventKey, PersonalRecord, Run } from '../types';
 import type { TrackingData } from '../engine/trackingPipeline';
 import { prKey } from '../types';
+import { isCurrentTrack } from './trackCache';
 
 export const DB_NAME = 'ghostlane';
 export const DB_VERSION = 2;
@@ -224,8 +225,15 @@ export async function hasDemoData(): Promise<boolean> {
 
 // ---------------- Tracking cache ----------------
 
-export async function getTrack(fingerprint: string, runnerId: string): Promise<TrackingData | undefined> {
-  return (await (await db()).get('tracks', trackKey(fingerprint, runnerId)))?.data;
+/** Cached tracking for a runner. A record written by another version of the tracker is removed and reported as
+ *  outdated, so the coach can be told to track again. */
+export async function getTrack(fingerprint: string, runnerId: string): Promise<{ data: TrackingData | null; outdated: boolean }> {
+  const d = await db();
+  const rec = await d.get('tracks', trackKey(fingerprint, runnerId));
+  if (!rec) return { data: null, outdated: false };
+  if (isCurrentTrack(rec.data)) return { data: rec.data, outdated: false };
+  await d.delete('tracks', rec.key);
+  return { data: null, outdated: true };
 }
 
 export async function putTrack(fingerprint: string, runnerId: string, data: TrackingData): Promise<void> {

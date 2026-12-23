@@ -35,11 +35,12 @@ Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 - [x] MediaPipe fixture test (Google Chrome; skips with reason if footage or models missing)
 - [x] Tracking cache (DB v2), cascade deletes; first-movement and finish-crossing suggestions
 - [x] Model files in `public/models/`; both start and run in the built worker (GPU and CPU), outside requests blocked
-- [ ] **Needs the user:** footage in `tests/fixtures/`
-- [x] **STOP: report** ← we are here
+- [x] Real footage (two panning 100 m clips): exact timing of fragmented MP4s, camera pass (pan, tilt, zoom, lens),
+      lane-aware runner following, 3D track camera, two-tap lines, pace-line ghost on panning clips
+- [x] **STOP: report** ← we are here (waiting for a test on your own clips and phone)
 
-M3 notes: pitch is estimated but not used in projection (measured effect ~0.15%). Ghost on panning
-clips moved to M4. Real-footage detection is untested until footage arrives.
+M3 notes: results and limits on real footage are in CLAUDE.md. Tracking a 10 s race takes 1–2 minutes on a laptop;
+speed on phones is untested.
 
 ## M4 — Ghost studio and HUD
 - [ ] Silhouette, skeleton; 3 ghosts; teammate / squad-best / target ghosts; radar; synced chart

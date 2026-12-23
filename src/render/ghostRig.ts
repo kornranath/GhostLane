@@ -2,7 +2,8 @@
 // All drawing takes a transform from video pixels to canvas CSS pixels.
 
 import type { CalibrationLine } from '../types';
-import type { PaceLineGeometry } from './paceLineGeometry';
+import type { LaneMark } from './groundGhost';
+import type { ProjectedLine } from '../state/lines';
 
 export interface ViewTransform {
   /** canvas CSS px = t + k · video px */
@@ -20,6 +21,8 @@ export interface PaceLineDraw {
   label: string;
   /** e.g. "+0.85 m · +0.09 s" */
   gapText: string | null;
+  /** Shorter text (metres only) for the arrow shown when the ghost is out of shot. */
+  edgeText?: string | null;
   gapColor: string | null;
   opacity: number;
   heightM: number;
@@ -36,8 +39,7 @@ function hexA(hex: string, a: number): string {
 }
 
 /** Pace line: glowing perspective-angled line across the lane, translucent vertical beam, floating pill. */
-export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, geo: PaceLineGeometry, g: PaceLineDraw): { onScreen: boolean } {
-  const at = geo.at(g.distanceM);
+export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, at: LaneMark, g: PaceLineDraw, post = false): { onScreen: boolean } {
   const n = toScreen(view, at.near);
   const f = toScreen(view, at.far);
   const b = toScreen(view, at.base);
@@ -55,6 +57,23 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   grad.addColorStop(1, hexA(g.color, 0));
   ctx.fillStyle = grad;
   ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
+
+  // Solid post: readable when the lane is only a few pixels wide (long shots from the stand).
+  if (post) {
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y);
+    ctx.lineTo(b.x, b.y - beamH);
+    ctx.strokeStyle = 'rgba(8,10,15,0.7)';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = g.color;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.fillStyle = g.color;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y - beamH, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // Glowing line across the lane (extended a little beyond the lane edges).
   const ex = { x: f.x - n.x, y: f.y - n.y };
@@ -102,6 +121,89 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   return { onScreen };
 }
 
+/** The ghost is out of shot: an arrow at the edge pointing to it, with the gap. */
+export function drawEdgeArrow(ctx: CanvasRenderingContext2D, view: ViewTransform, edge: { x: number; y: number; angle: number }, g: PaceLineDraw) {
+  if (g.opacity <= 0) return;
+  const p = toScreen(view, edge);
+  const W = ctx.canvas.clientWidth || ctx.canvas.width;
+  ctx.save();
+  ctx.globalAlpha = g.opacity;
+  ctx.translate(p.x, p.y);
+  ctx.rotate(edge.angle);
+  ctx.beginPath();
+  ctx.moveTo(12, 0);
+  ctx.lineTo(-8, -10);
+  ctx.lineTo(-3, 0);
+  ctx.lineTo(-8, 10);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(8,10,15,0.85)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = g.color;
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.globalAlpha = g.opacity;
+  ctx.font = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
+  ctx.textBaseline = 'middle';
+  const gap = g.edgeText ? `  ${g.edgeText}` : '';
+  const w = ctx.measureText(g.label + gap).width + 18;
+  const px = Math.min(Math.max(4, p.x + (Math.cos(edge.angle) >= 0 ? -w - 16 : 16)), W - w - 4);
+  ctx.fillStyle = 'rgba(8,10,15,0.82)';
+  roundRect(ctx, px, p.y - 12, w, 24, 12);
+  ctx.fill();
+  ctx.strokeStyle = g.gapColor ?? g.color;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = '#F3F6FC';
+  ctx.fillText(g.label, px + 9, p.y + 0.5);
+  if (gap) {
+    ctx.fillStyle = g.gapColor ?? g.color;
+    ctx.fillText(gap, px + 9 + ctx.measureText(g.label).width, p.y + 0.5);
+  }
+  ctx.restore();
+}
+
+/** Placed lines as the solved camera sees them on this frame: thin, no handles (not editable here). */
+export function drawProjectedLines(ctx: CanvasRenderingContext2D, view: ViewTransform, lines: readonly ProjectedLine[]) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,184,0,0.75)';
+  ctx.fillStyle = '#FFB800';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([3, 4]);
+  ctx.font = '600 11px ui-monospace, Menlo, monospace';
+  ctx.textBaseline = 'bottom';
+  for (const l of lines) {
+    const n = toScreen(view, l.near);
+    const f = toScreen(view, l.far);
+    ctx.beginPath();
+    ctx.moveTo(n.x, n.y);
+    ctx.lineTo(f.x, f.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    outlined(ctx, `${l.distanceM} m`, f.x + 6, f.y - 2);
+    ctx.setLineDash([3, 4]);
+    ctx.lineWidth = 1.5;
+  }
+  ctx.restore();
+}
+
+/** Where the coach tapped the runner. */
+export function drawSeed(ctx: CanvasRenderingContext2D, view: ViewTransform, at: { x: number; y: number }) {
+  const s = toScreen(view, at);
+  ctx.save();
+  ctx.strokeStyle = '#00E5FF';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(s.x, s.y, 12, 0, Math.PI * 2);
+  ctx.moveTo(s.x - 18, s.y);
+  ctx.lineTo(s.x - 6, s.y);
+  ctx.moveTo(s.x + 6, s.y);
+  ctx.lineTo(s.x + 18, s.y);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
@@ -112,15 +214,29 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
   ctx.closePath();
 }
 
+/** Text with a dark edge, readable over any picture. Uses the current fill colour. */
+function outlined(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(8,10,15,0.85)';
+  ctx.lineWidth = 3;
+  ctx.lineJoin = 'round';
+  ctx.strokeText(text, x, y);
+  ctx.restore();
+  ctx.fillText(text, x, y);
+}
+
 export const HANDLE_RADIUS = 11;
 
-export function drawCalibration(ctx: CanvasRenderingContext2D, view: ViewTransform, lines: readonly CalibrationLine[], active: number | null) {
+/** @param stretchTo  while the second end is being chosen: the point under the finger (video pixels) */
+export function drawCalibration(ctx: CanvasRenderingContext2D, view: ViewTransform, lines: readonly CalibrationLine[], active: number | null, stretchTo: { x: number; y: number } | null = null) {
   ctx.save();
   lines.forEach((l, i) => {
-    if (!Number.isFinite(l.near.x) || !Number.isFinite(l.far.x)) return;
-    const n = toScreen(view, l.near);
-    const f = toScreen(view, l.far);
+    if (!Number.isFinite(l.near.x)) return;
     const hot = i === active;
+    const farPt = hot && stretchTo ? stretchTo : l.far;
+    const whole = Number.isFinite(farPt.x);
+    const n = toScreen(view, l.near);
+    const f = whole ? toScreen(view, farPt) : n;
     ctx.strokeStyle = hot ? '#00E5FF' : 'rgba(255,184,0,0.95)';
     ctx.lineWidth = 2;
     ctx.setLineDash([6, 4]);
@@ -133,6 +249,7 @@ export function drawCalibration(ctx: CanvasRenderingContext2D, view: ViewTransfo
       [n, true],
       [f, false],
     ] as const) {
+      if (!filled && !whole) continue;
       ctx.beginPath();
       ctx.arc(p.x, p.y, HANDLE_RADIUS, 0, Math.PI * 2);
       ctx.fillStyle = filled ? 'rgba(255,184,0,0.35)' : 'rgba(8,10,15,0.5)';
@@ -146,7 +263,7 @@ export function drawCalibration(ctx: CanvasRenderingContext2D, view: ViewTransfo
     ctx.font = '600 11px ui-monospace, Menlo, monospace';
     ctx.fillStyle = '#FFB800';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(`${l.distanceM} m`, f.x + 14, f.y - 4);
+    outlined(ctx, whole ? `${l.distanceM} m` : `${l.distanceM} m · tap the other end`, f.x + 14, f.y - 4);
   });
   ctx.restore();
 }
@@ -198,7 +315,7 @@ export interface TrackDraw {
   /** Torso keyframes of the active runner, in video pixels. */
   path: { x: number; y: number; manual: boolean }[];
   /** Torso point at the current frame (interpolated), if inside the tracked range. */
-  current: { x: number; y: number; manual: boolean } | null;
+  current: { x: number; y: number; manual: boolean; /** Not seen around this moment: filled in between. */ guessed?: boolean } | null;
   editable: boolean;
 }
 
@@ -238,8 +355,14 @@ export function drawTracking(ctx: CanvasRenderingContext2D, v: ViewTransform, t:
   if (t.current) {
     const s = toScreen(v, t.current);
     ctx.globalAlpha = 1;
-    ctx.strokeStyle = t.current.manual ? '#FFB800' : '#F3F6FC';
+    ctx.strokeStyle = t.current.manual ? '#FFB800' : t.current.guessed ? '#8B95A9' : '#F3F6FC';
     ctx.lineWidth = 2;
+    if (t.current.guessed) {
+      ctx.font = '600 11px system-ui, sans-serif';
+      ctx.fillStyle = '#FFB800';
+      outlined(ctx, 'not seen here · est.', s.x + 16, s.y - 8);
+      ctx.setLineDash([3, 3]);
+    }
     ctx.beginPath();
     ctx.arc(s.x, s.y, t.editable ? 9 : 6, 0, Math.PI * 2);
     ctx.stroke();

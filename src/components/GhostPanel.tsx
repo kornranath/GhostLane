@@ -1,5 +1,6 @@
 import { RotateCcw } from 'lucide-react';
 import type { AnalysisDraft } from '../types';
+import type { Placing } from '../state/lines';
 import { LinesEditor } from './LinesEditor';
 import { Button, Field, Section, Segmented, inputCls } from './ui';
 
@@ -21,16 +22,20 @@ interface Props {
   setOpacity: (v: number) => void;
   hud: boolean;
   setHud: (v: boolean) => void;
-  placing: number | null;
-  setPlacing: (i: number | null) => void;
+  placing: Placing | null;
+  setPlacing: (p: Placing | null) => void;
+  frame: number;
+  frameFor: (role: 'start' | 'finish' | 'mid', distanceM: number) => number | null;
+  onSeek: (frame: number) => void;
   updateDraft: (fn: (d: AnalysisDraft) => AnalysisDraft) => void;
-  geometryKind: 'linear' | 'projective' | null;
+  mapping: 'linear' | 'projective' | 'camera' | null;
   notice: string | null;
 }
 
 /** Ghost choice, display options, and the line placement the pace line needs. */
 export function GhostPanel(p: Props) {
   const { draft } = p;
+  const pan = draft.setup.cameraKind === 'pan';
   return (
     <div>
       <Section title="Ghost">
@@ -78,18 +83,36 @@ export function GhostPanel(p: Props) {
         title="Track lines"
         right={
           draft.calibration.length > 0 ? (
-            <Button variant="ghost" className="!min-h-9 text-xs" onClick={() => p.updateDraft((d) => ({ ...d, calibration: [] }))}>
+            <Button
+              variant="ghost"
+              className="text-xs"
+              onClick={() => {
+                p.setPlacing(null);
+                p.updateDraft((d) => ({ ...d, calibration: [] }));
+              }}
+            >
               <RotateCcw size={13} /> Clear
             </Button>
           ) : undefined
         }
       >
         <p className="mb-2 text-xs text-muted">
-          Tap where each painted line crosses the runner’s lane (near edge), then drag the hollow handle along the line to the lane’s far edge. Two lines map distance linearly; a third makes it perspective-correct. Tracking uses the same lines as distance anchors.
+          {pan
+            ? 'The ghost is drawn through the measured camera movement, so it needs these lines and a tracked runner. Thin dotted lines show where the camera model puts each line on the frame you are viewing: they should sit on the paint.'
+            : 'Tap where each painted line meets the near edge of the runner’s lane, then where it meets the far edge. Two lines map distance linearly; a third makes it perspective-correct. Tracking uses the same lines as distance anchors.'}
         </p>
-        <LinesEditor draft={draft} placing={p.placing} setPlacing={p.setPlacing} updateDraft={p.updateDraft} />
+        <LinesEditor draft={draft} placing={p.placing} setPlacing={p.setPlacing} updateDraft={p.updateDraft} frame={p.frame} frameFor={p.frameFor} onSeek={p.onSeek} />
         <div className="micro mt-1">
-          Mapping: {p.geometryKind === 'projective' ? 'perspective-correct (3 lines)' : p.geometryKind === 'linear' ? 'linear (2 lines)' : 'needs start and finish lines'}
+          Mapping:{' '}
+          {p.mapping === 'camera'
+            ? 'solved camera (model est.)'
+            : p.mapping === 'projective'
+              ? 'perspective-correct (3 lines)'
+              : p.mapping === 'linear'
+                ? 'linear (2 lines)'
+                : pan
+                  ? 'needs both lines and tracking'
+                  : 'needs start and finish lines'}
         </div>
       </Section>
     </div>

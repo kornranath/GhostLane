@@ -24,9 +24,35 @@ What it checks, per clip:
   "finishFrame": 482,
   "seed": { "frame": 61, "x": 412, "y": 530 },
   "athleteHeightM": 1.8,
-  "expectedTimeS": 7.02
+  "lines": [
+    { "role": "start", "distanceM": 0, "near": { "x": 310, "y": 640 }, "far": { "x": 402, "y": 471 }, "frame": 40 },
+    { "role": "finish", "distanceM": 60, "near": { "x": 905, "y": 655 }, "far": { "x": 861, "y": 480 }, "frame": 480 }
+  ],
+  "expectedTimeS": 7.02,
+  "expectedSplits": [{ "distanceM": 30, "timeS": 4.1 }],
+  "splitToleranceS": 0.1
 }
 ```
 
-`seed` is a point on the runner in video pixels. `expectedTimeS` (e.g. from hand timing or the app's
-marks) is optional: when present, the tracked total must be within the reported ± of it.
+Coordinates are full-resolution video pixels. Frame numbers are positions in the clip's frame-time (PTS)
+table, counted from 0.
+
+| Key | Meaning |
+|---|---|
+| `startFrame` | First frame showing the runner's first visible movement (blocks/standing), or the fly-line crossing. |
+| `finishFrame` | First frame where the torso has reached the finish line. |
+| `seed` | A point on the runner's torso, ideally mid-race when they are clear of others. |
+| `lines` | Painted marks at a known distance (`role`: `start`, `finish` or `mid`): two well-separated points on the centre of the line, `near` being the end closer to the camera, read on `frame`. Needed for a panning camera. Leave out any mark whose distance is not certain. |
+| `expectedTimeS` | Optional reference total **from first movement**, not from the gun: subtract the reaction time from an official time. The tracked total must be within the app's reported ± of it. |
+| `expectedSplits`, `splitToleranceS` | Optional reference split times, also from first movement. Tolerance defaults to 0.10 s. |
+
+The test does not read these keys; they are for checking by hand and for scripts: `earlySeed` (a second torso
+point just after the start), `laneCheck` (`frame`, `line`, `points`: 4–6 points along one straight lane line,
+which a solved camera must place at a constant distance across the track), `expectedTimeUncertaintyS` and
+`notes` (where the reference came from and how sure it is).
+
+The full test requires the runner to be tracked in more than 85% of the frames between start and finish, the
+camera to be recognised as `cameraKind` says, and the time targets above. It prints the actual errors whether
+it passes or not. If a target is missed, report why; do not loosen it.
+
+Sidecars are git-ignored like the clips. Keep athletes' names out of this file and out of the test.

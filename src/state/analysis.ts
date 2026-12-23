@@ -6,6 +6,7 @@ import { computeSplits, runStats, splitDistances, type RunStats, type Split } fr
 import { curveFromModel, fitSprintModel, modelD, solveTargetModel, tauFromHistory, DEFAULT_TAU_S } from '../engine/sprintModel';
 import { combineUncertainty, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from '../engine/timing';
 import type { Ghost } from '../engine/ghost';
+import type { GroundCamera } from '../render/groundGhost';
 import { measureRun, type MappingKind } from '../engine/measure';
 import type { TrackingData } from '../engine/trackingPipeline';
 import { focalFromHfov } from '../engine/cameraModel';
@@ -15,6 +16,8 @@ import type { CalibrationLine } from '../types';
 export type ResultMethod = 'model-from-total' | 'model-from-anchors' | 'tracked';
 
 export interface TrackedDetails {
+  /** The lines alone left the middle of the race open, and a typical speed curve filled it in: not a measurement. */
+  leansOnModel: boolean;
   mapping: MappingKind;
   cameraMode: 'tripod' | 'pan' | 'fallback';
   distanceSigmaM: number;
@@ -23,6 +26,8 @@ export interface TrackedDetails {
   samples: { t: number; d: number }[];
   finishSuggestion: number | null;
   finishSubFrame: boolean;
+  /** Solved moving camera, for drawing on the track. Holds functions: recomputed, never stored. */
+  trackCamera: GroundCamera | null;
 }
 
 export interface RunnerResult {
@@ -140,6 +145,8 @@ export interface TrackedInput extends ResultInput {
   calibration: CalibrationLine[];
   athleteHeightM: number;
   width: number;
+  /** Frame height in pixels (portrait clips need it; default 16:9). */
+  height?: number;
 }
 
 /** Tracked measurement (M3). Falls back to null when tracking cannot produce a curve. */
@@ -159,6 +166,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
     athleteHeightM: input.athleteHeightM,
     f: focalFromHfov(input.width),
     cx: input.width / 2,
+    height: input.height,
   });
   if (!m) return null;
   return {
@@ -182,6 +190,8 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
       samples: m.samples,
       finishSuggestion: m.finishSuggestion,
       finishSubFrame: m.finishSubFrame,
+      trackCamera: m.trackCamera,
+      leansOnModel: m.splitLabel === 'model est.',
     },
   };
 }

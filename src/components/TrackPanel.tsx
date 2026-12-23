@@ -2,6 +2,8 @@ import { Crosshair, Eraser, Footprints, Loader2, Pencil, RotateCcw, ScanSearch, 
 import type { AnalysisDraft } from '../types';
 import type { TrackingData } from '../engine/trackingPipeline';
 import type { RunnerResult } from '../state/analysis';
+import type { TrackGap } from '../render/trackOverlay';
+import { lineState, type Placing } from '../state/lines';
 import { LinesEditor } from './LinesEditor';
 import { Button, ConfidenceBadge, Section } from './ui';
 
@@ -32,8 +34,14 @@ interface Props {
   setSeeding: (v: boolean) => void;
   editing: boolean;
   setEditing: (v: boolean) => void;
-  placing: number | null;
-  setPlacing: (i: number | null) => void;
+  placing: Placing | null;
+  setPlacing: (p: Placing | null) => void;
+  frameFor: (role: 'start' | 'finish' | 'mid', distanceM: number) => number | null;
+  onSeek: (frame: number) => void;
+  /** Stretches between the marks where the runner was not seen. */
+  gaps: TrackGap[];
+  /** The cached tracking came from an earlier version and was removed. */
+  outdated: boolean;
   updateDraft: (fn: (d: AnalysisDraft) => AnalysisDraft) => void;
   onTrack: () => void;
   onCancel: () => void;
@@ -45,18 +53,19 @@ interface Props {
   hasPointHere: boolean;
 }
 
-const MAPPING_TEXT = {
+const MAPPING_TEXT: Partial<Record<string, string>> = {
   'projective-lines': 'perspective-correct map through the placed lines',
   'camera-tripod': 'camera model (tripod)',
   'camera-pan': 'camera model with measured pan',
   'runner-relative': 'runner-relative fallback (camera motion not measured)',
-} as const;
+};
 
 export function TrackPanel(p: Props) {
   const r = p.draft.runners[p.activeRunner];
   if (!r) return null;
   const pan = p.draft.setup.cameraKind === 'pan';
-  const hasLine = (role: 'start' | 'finish') => p.draft.calibration.some((l) => l.role === role && Number.isFinite(l.near.x));
+  const states = (['start', 'finish'] as const).map((role) => lineState(p.draft.calibration.find((l) => l.role === role), pan));
+  const longGaps = [...p.gaps].sort((a, b) => b.seconds - a.seconds).slice(0, 3);
   const ready = r.seed && r.startFrame !== null && r.finishFrame !== null;
   const missing = [!r.seed && 'pick the runner', r.startFrame === null && 'mark the start', r.finishFrame === null && 'mark the finish'].filter(Boolean).join(', ');
   const t = p.result?.tracked;
@@ -75,10 +84,16 @@ export function TrackPanel(p: Props) {
       <div className="mb-3">
         <div className="mb-1 text-xs font-medium">1 · Pick the runner</div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant={p.seeding ? 'primary' : 'subtle'} className="!min-h-10 text-xs" onClick={() => p.setSeeding(!p.seeding)} data-testid="pick-runner" disabled={busy}>
+          <Button variant={p.seeding ? 'primary' : 'subtle'} className="text-xs" onClick={() => p.setSeeding(!p.seeding)} data-testid="pick-runner" disabled={busy}>
             <Crosshair size={14} /> {p.seeding ? 'Tap them on the video…' : r.seed ? 'Re-pick' : 'Tap the runner'}
           </Button>
-          <span className="num text-[11px] text-muted">{r.seed ? `picked on ${p.formatFrame(r.seed.frame)}` : 'pause on a frame where they are clearly visible'}</span>
+          {r.seed ? (
+            <button className="num min-h-11 text-[11px] text-muted underline-offset-2 hover:underline" onClick={() => p.onSeek(r.seed!.frame)}>
+              picked on {p.formatFrame(r.seed.frame)}
+            </button>
+          ) : (
+            <span className="text-[11px] text-muted">pause on a frame where they are upright and not hidden, then tap their body</span>
+          )}
         </div>
       </div>
 
@@ -89,18 +104,26 @@ export function TrackPanel(p: Props) {
           placing={p.placing}
           setPlacing={p.setPlacing}
           updateDraft={p.updateDraft}
+          frame={p.frame}
+          frameFor={p.frameFor}
+          onSeek={p.onSeek}
           hint={
             pan
-              ? 'Panning: place each line on a frame where it is in view, ideally as the runner crosses it. Start and finish are the minimum; each extra mark (e.g. 30 m, 60 m) makes the distances much firmer.'
-              : 'Tap where each line meets the runner’s lane. With three or more lines the distance map is exact; with two it uses the camera model and the runner’s height.'
+              ? 'For each line, go to a frame where it is in view and tap both of its ends. Follow the paint across as many lanes as you can see: a longer line is more accurate. Start and finish are the minimum; extra marks (e.g. 30 m, 60 m) make the distances much firmer.'
+              : 'Tap where each line meets the near edge of the runner’s lane, then the far edge. With three or more lines the distance map is exact; with two it uses the camera model and the runner’s height.'
           }
         />
-        {(!hasLine('start') || !hasLine('finish')) && <p className="mt-1 text-[11px] text-ghost2">Without the start and finish lines, distances rest on the marked frames and the runner’s height (lower confidence).</p>}
+        {states.includes('needs-second-end') ? (
+          <p className="mt-1 text-[11px] text-ghost2">A line has only one end. Both ends are needed to work out where the camera stands.</p>
+        ) : (
+          states.includes('empty') && <p className="mt-1 text-[11px] text-ghost2">Without the start and finish lines, distances rest on the marked frames and the runner’s height (lower confidence){pan ? ', and the ghost cannot be drawn' : ''}.</p>
+        )}
       </div>
 
       <div className="mb-3">
         <div className="mb-1 text-xs font-medium">3 · Track</div>
         {p.vision.kind === 'unavailable' && <p className="mb-2 text-[11px] text-behind">{p.vision.message}</p>}
+        {p.outdated && !p.track && !busy && <p className="mb-2 text-[11px] text-ghost2" data-testid="track-outdated">Tracking has been improved since this clip was tracked. Track the runner again to use it; your marks and lines are kept.</p>}
         {busy ? (
           <div data-testid="track-progress">
             <div className="mb-1 flex items-center justify-between text-xs">
@@ -114,17 +137,17 @@ export function TrackPanel(p: Props) {
             <div className="mb-2 h-1.5 overflow-hidden rounded bg-panel2">
               <div className="h-full bg-ghost1 transition-[width]" style={{ width: `${(100 * p.progress!.done) / Math.max(1, p.progress!.total)}%` }} />
             </div>
-            <Button variant="subtle" className="!min-h-10 text-xs" onClick={p.onCancel}>
+            <Button variant="subtle" className="text-xs" onClick={p.onCancel}>
               <X size={14} /> Cancel
             </Button>
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="primary" className="!min-h-10 text-xs" disabled={!ready || p.vision.kind === 'unavailable'} onClick={p.onTrack} data-testid="track-runner">
+            <Button variant="primary" className="text-xs" disabled={!ready || p.vision.kind === 'unavailable'} onClick={p.onTrack} data-testid="track-runner">
               <ScanSearch size={14} /> {p.track ? 'Track again' : 'Track runner'}
             </Button>
             {p.track && (
-              <Button variant="ghost" className="!min-h-10 text-xs" onClick={p.onClear}>
+              <Button variant="ghost" className="text-xs" onClick={p.onClear}>
                 <RotateCcw size={13} /> Clear tracking
               </Button>
             )}
@@ -140,7 +163,11 @@ export function TrackPanel(p: Props) {
                 ? 'loading on-device models…'
                 : 'on-device; models load when you track'}
         </div>
-        {p.error && <p className="mt-2 text-[11px] text-behind" role="alert">{p.error}</p>}
+        {p.error && (
+          <div className="mt-2 rounded-md border border-behind/40 bg-behind/10 p-2 text-xs text-behind" role="alert" data-testid="track-error">
+            {p.error}
+          </div>
+        )}
       </div>
 
       {p.track && (
@@ -150,12 +177,23 @@ export function TrackPanel(p: Props) {
           </div>
           {t && (
             <>
-              <div className="text-muted">Distance from: {MAPPING_TEXT[t.mapping]}</div>
+              <div className="text-muted">Distance from: {MAPPING_TEXT[t.mapping] ?? 'camera model'}</div>
               <div className="num text-muted">
                 coverage {(t.trackCoverage * 100).toFixed(0)}%{t.distanceSigmaM > 0 ? ` · distances ±${t.distanceSigmaM < 0.1 ? t.distanceSigmaM.toFixed(2) : t.distanceSigmaM.toFixed(1)} m (1σ)` : ''}
               </div>
             </>
           )}
+          {longGaps.map((g) => (
+            <div key={g.from} className="flex items-center justify-between gap-2 text-ghost2">
+              <span className="num">
+                Runner not seen for {g.seconds.toFixed(1)} s (#{g.from}–#{g.to}); filled in as an estimate
+              </span>
+              <Button variant="ghost" className="text-xs" onClick={() => p.onSeek(Math.round((g.from + g.to) / 2))}>
+                Go
+              </Button>
+            </div>
+          ))}
+          {p.gaps.length > longGaps.length && <div className="num text-ghost2">…and {p.gaps.length - longGaps.length} shorter gaps (amber on the timeline)</div>}
           {p.result?.warnings.map((w) => (
             <div key={w} className="mt-1 text-ghost2">
               {w}

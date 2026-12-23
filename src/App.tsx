@@ -7,7 +7,7 @@ import { VideoFileSource } from './sources/VideoFileSource';
 import { SyntheticSource } from './sources/SyntheticSource';
 import type { SyntheticFps, SyntheticVariantId } from './sources/syntheticScene';
 import { getDraft, putRun, approvePR, saveDraft, uuid, hasDemoData, getTrack, putTrack, deleteTrack } from './storage/db';
-import { runTracking, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
+import { runTracking, RunnerNotFound, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
 import { buildTorsoSeries, mergeKeyframes } from './engine/keyframes';
 import { focalFromHfov } from './engine/cameraModel';
 import { VisionClient } from './vision/visionClient';
@@ -19,6 +19,11 @@ import { mpsToKmh, sampleCurve } from './engine/kinematics';
 import { modelV } from './engine/sprintModel';
 import { buildPaceLineGeometry } from './render/paceLineGeometry';
 import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, ghostFromRun, runnerDistanceAt } from './state/analysis';
+import { hasFar, lineShownOn, measurementLines, nextStep, placeLineTap, projectLines, type LineEnd, type Placing } from './state/lines';
+import { boxAt, MAX_SEEN_GAP_S, trackGaps } from './render/trackOverlay';
+import { regridDraft } from './state/regrid';
+import { trackFitsClip } from './storage/trackCache';
+import { isFragmentedMp4 } from './sources/mp4Pts';
 import { ensureDemoDraft, seedDemoData } from './state/demo';
 import { useSquad } from './state/useSquad';
 import { VideoStage, type StageOverlay } from './components/VideoStage';
@@ -54,7 +59,9 @@ export default function App() {
   const [ghostsOn, setGhostsOn] = useState(true);
   const [opacity, setOpacity] = useState(0.85);
   const [hud, setHud] = useState(true);
-  const [placing, setPlacing] = useState<number | null>(null);
+  const [placing, setPlacing] = useState<Placing | null>(null);
+  /** A line handle being dragged: kept out of the draft until it is let go, so results are computed once. */
+  const [lineDrag, setLineDrag] = useState<{ line: number; end: LineEnd; p: { x: number; y: number } } | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [modal, setModal] = useState<'squad' | 'guide' | null>(null);
@@ -66,6 +73,7 @@ export default function App() {
   const [tracks, setTracks] = useState<Record<string, TrackingData>>({});
   const [progress, setProgress] = useState<TrackProgress | null>(null);
   const [trackError, setTrackError] = useState<string | null>(null);
+  const [outdated, setOutdated] = useState<Record<string, boolean>>({});
   const [vision, setVision] = useState<VisionStatus>({ kind: 'idle' });
   const [seeding, setSeeding] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -83,12 +91,14 @@ export default function App() {
     setFrame(s.currentFrame());
     setActive(0);
     setPlacing(null);
+    setLineDrag(null);
     setGhostChoice('auto');
     setPlaying(false);
     setSeeding(false);
     setEditing(false);
     setTrackError(null);
     if (abortRef.current) abortRef.current.aborted = true;
+    abortRef.current = null;
     setProgress(null);
     setTracks({});
     setVision(s.kind === 'synthetic' ? { kind: 'synthetic' } : visionRef.current ? { kind: 'ready', delegate: visionRef.current.delegate } : { kind: 'idle' });
@@ -97,13 +107,20 @@ export default function App() {
   // Cached tracking for this clip.
   const draftKey = draft ? `${draft.fingerprint}|${draft.runners.map((r) => r.id).join(',')}` : '';
   useEffect(() => {
-    if (!draft) return;
+    if (!draft || !source) return;
     let cancelled = false;
     void Promise.all(draft.runners.map(async (r) => [r.id, await getTrack(draft.fingerprint, r.id)] as const)).then((pairs) => {
       if (cancelled) return;
       const next: Record<string, TrackingData> = {};
-      for (const [id, t] of pairs) if (t) next[id] = t;
+      const old: Record<string, boolean> = {};
+      for (const [id, t] of pairs) {
+        // Observed frame times are refined while watching, so only an exact table can contradict the cache.
+        const fits = !!t.data && (source.timingMode === 'observed' || trackFitsClip(t.data, source.frameCount(), (n) => source.frameTime(n)));
+        if (t.data && fits) next[id] = t.data;
+        old[id] = t.outdated || (!!t.data && !fits);
+      }
       setTracks(next);
+      setOutdated(old);
     });
     return () => {
       cancelled = true;
@@ -111,7 +128,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]);
 
-  useEffect(() => () => visionRef.current?.dispose(), []);
+  useEffect(
+    () => () => {
+      visionRef.current?.dispose();
+      visionRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!source) return;
@@ -138,17 +161,25 @@ export default function App() {
       setLoading('Opening video…');
       try {
         const s = await VideoFileSource.open(file, setLoading);
-        const existing = await getDraft(s.fingerprint.id);
+        let existing = await getDraft(s.fingerprint.id);
+        // Marks made on another frame table: earlier versions guessed the frames of fragmented files.
+        if (existing && s.timingMode === 'pts-table' && existing.frameCount !== s.frameCount() && (existing.frameCount !== undefined || (await isFragmentedMp4(file)))) {
+          existing = regridDraft(existing, s.pts);
+          if (existing.runners.some((r) => r.startFrame !== null || r.finishFrame !== null)) {
+            setError('The exact frame times of this clip can now be read, so your marks were moved to the matching frames. Please check the start and finish.');
+          }
+        }
         const ask = detectSlowMo(s.fileFps).ask;
         const d: AnalysisDraft = existing ?? {
           fingerprint: s.fingerprint.id,
           fileName: file.name,
-          setup: { event: { distanceM: 60, startType: 'blocks' }, slowMoFactor: 1, captureFps: s.fileFps, cameraPosition: 'middle', cameraKind: 'tripod', slowMoAnswered: !ask },
+          setup: { event: { distanceM: 60, startType: 'blocks' }, slowMoFactor: 1, captureFps: s.fileFps, cameraPosition: 'middle', cameraKind: 'pan', cameraAnswered: false, slowMoAnswered: !ask },
           runners: [{ id: uuid(), athleteId: null, startFrame: null, finishFrame: null, anchors: [] }],
           calibration: [],
           step: 'setup',
           updatedAt: Date.now(),
         };
+        if (s.timingMode === 'pts-table') d.frameCount = s.frameCount();
         replaceSource(s, d);
         setTab('analyse');
       } catch (e) {
@@ -192,7 +223,7 @@ export default function App() {
   const seekState = useRef<{ busy: boolean; pending: number | null }>({ busy: false, pending: null });
   const seek = useCallback(
     async (n: number) => {
-      if (!source) return;
+      if (!source || abortRef.current) return; // tracking is stepping through the video itself
       const clamped = Math.max(0, Math.min(source.frameCount() - 1, Math.round(n)));
       setFrame(clamped);
       const st = seekState.current;
@@ -214,7 +245,7 @@ export default function App() {
   );
 
   const togglePlay = useCallback(() => {
-    if (!source) return;
+    if (!source || abortRef.current) return;
     if (source.isPlaying()) source.pause();
     else source.play(rate);
     setPlaying(source.isPlaying());
@@ -248,6 +279,7 @@ export default function App() {
     (p: { x: number; y: number }) => {
       patchRunnerKeepSaved((r) => ({ ...r, seed: { frame, x: p.x, y: p.y } }));
       setSeeding(false);
+      setTrackError(null);
     },
     [patchRunnerKeepSaved, frame],
   );
@@ -287,20 +319,25 @@ export default function App() {
     source.pause();
     const signal = { aborted: false };
     abortRef.current = signal;
-    const keepFrame = source.currentFrame();
+    let keepFrame = source.currentFrame();
+    let release = () => {};
+    setPlacing(null);
     setProgress({ done: 0, total: 1, label: 'Starting…' });
     try {
       let provider;
-      let label: string;
+      const synthetic = source instanceof SyntheticSource;
       if (source instanceof SyntheticSource) {
         provider = syntheticProvider(source.scene);
-        label = 'Tracking (demo)…';
       } else {
         setProgress({ done: 0, total: 1, label: 'Loading on-device models…' });
         const client = await ensureVision();
-        provider = videoProvider(source, client);
-        label = `Tracking on ${client.delegate}…`;
+        const vp = videoProvider(source, client);
+        release = vp.dispose;
+        provider = vp;
       }
+      setProgress({ done: 0, total: 1, label: 'Finding the runner you tapped…' });
+      // The camera moved the same way for everybody: reuse its path from any earlier tracking of this clip.
+      const withCamera = [r.id, ...Object.keys(tracks)].map((id) => tracks[id]).find((t) => t && t.poses.length > 0);
       const data = await runTracking({
         pts: source.pts,
         slowMo: draft.setup.slowMoFactor,
@@ -311,24 +348,39 @@ export default function App() {
         provider,
         fFull: focalFromHfov(source.width),
         widthFull: source.width,
+        heightFull: source.height,
+        singleLook: synthetic,
+        previous: withCamera ?? tracks[r.id] ?? null,
         grayDownscale: grayDownscaleFor(source.width),
         cameraKind: draft.setup.cameraKind,
         startType: draft.setup.event.startType,
-        onProgress: (done, total) => setProgress({ done, total, label }),
+        onProgress: (done, total, stage) => setProgress({ done, total, label: stage === 'camera' ? 'Measuring camera motion…' : 'Following the runner…' }),
         signal,
       });
       if (data.points.length < 4) throw new Error('The runner could not be followed from the frame you picked. Pick them on a frame where they are clearly visible and not overlapping anyone.');
       await putTrack(draft.fingerprint, r.id, data);
+      if (signal.aborted) return; // another clip was opened meanwhile (the result is cached for this one)
       setTracks((t) => ({ ...t, [r.id]: data }));
+      setOutdated((o) => ({ ...o, [r.id]: false }));
       patchRunnerKeepSaved((x) => x);
     } catch (e) {
-      if (!(e instanceof TrackingCancelled) && !signal.aborted) setTrackError(e instanceof Error ? e.message : String(e));
+      if (!(e instanceof TrackingCancelled) && !signal.aborted) {
+        setTrackError(e instanceof Error ? e.message : String(e));
+        if (e instanceof RunnerNotFound) {
+          // Back to the frame that was tapped, ready for another tap.
+          keepFrame = r.seed.frame;
+          setSeeding(true);
+        }
+      }
     } finally {
-      if (abortRef.current === signal) abortRef.current = null;
-      setProgress(null);
-      void source.seekToFrame(keepFrame);
+      release();
+      if (abortRef.current === signal) {
+        abortRef.current = null;
+        setProgress(null);
+        void source.seekToFrame(keepFrame);
+      }
     }
-  }, [source, draft, active, ensureVision, patchRunnerKeepSaved]);
+  }, [source, draft, active, tracks, ensureVision, patchRunnerKeepSaved]);
 
   const onCancelTrack = useCallback(() => {
     if (abortRef.current) abortRef.current.aborted = true;
@@ -358,9 +410,15 @@ export default function App() {
       const tr = tracks[r.id];
       if (tr) {
         const athlete = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
-        const lines = draft.calibration.map((l) => ({ ...l, distanceM: l.role === 'start' ? 0 : l.role === 'finish' ? draft.setup.event.distanceM : l.distanceM }));
-        const tracked = computeTrackedResult({ ...base, tracking: tr, calibration: lines, athleteHeightM: athlete?.heightM ?? 1.75, width: source.width });
-        if (tracked) return tracked;
+        try {
+          const tracked = computeTrackedResult({ ...base, tracking: tr, calibration: measurementLines(draft.calibration, draft.setup), athleteHeightM: athlete?.heightM ?? 1.75, width: source.width, height: source.height });
+          if (tracked) return tracked;
+        } catch (e) {
+          // The timing never depends on tracking: say so and fall back to the marks.
+          console.error('Tracked measurement failed', e);
+          const plain = computeRunnerResult(base);
+          return plain && { ...plain, warnings: [...plain.warnings, 'The tracked path could not be turned into distances, so these numbers use the marks only. Check the track lines.'] };
+        }
       }
       return computeRunnerResult(base);
     });
@@ -435,14 +493,23 @@ export default function App() {
     return ghostFromRun(run, squad.athleteById.get(opt.athleteId), GHOST_COLOR, opt.label);
   }, [ghostOptions, resolvedGhostKey, squad]);
 
+  const activeResult = results[active] ?? null;
+  const activeTrack = activeRunner ? tracks[activeRunner.id] ?? null : null;
+  const pan = draft?.setup.cameraKind === 'pan';
   const calibration: CalibrationLine[] = useMemo(() => {
     if (!draft) return [];
-    // Start/finish lines follow the current event distance.
-    return draft.calibration.map((l) => ({ ...l, distanceM: l.role === 'start' ? 0 : l.role === 'finish' ? draft.setup.event.distanceM : l.distanceM }));
-  }, [draft]);
-  const geometry = useMemo(() => (draft?.setup.cameraKind === 'tripod' ? buildPaceLineGeometry(calibration) : null), [calibration, draft?.setup.cameraKind]);
-
-  const activeResult = results[active] ?? null;
+    // Start/finish lines follow the current event distance; a handle being dragged is shown where the finger is.
+    return measurementLines(draft.calibration, draft.setup).map((l, i) => (lineDrag?.line === i ? { ...l, [lineDrag.end]: lineDrag.p } : l));
+  }, [draft, lineDrag]);
+  // Lines fixed in the picture: a tripod, or a "panning" clip whose camera turned out to stand still.
+  const still = draft?.setup.cameraKind === 'tripod' || activeTrack?.panStatus === 'tripod';
+  const geometry = useMemo(() => (still ? buildPaceLineGeometry(calibration) : null), [calibration, still]);
+  // Moving camera: only within the stretch where its motion was measured.
+  const videoT = source ? source.frameTime(frame) : 0;
+  const solved = geometry ? null : activeResult?.tracked?.trackCamera ?? null;
+  const measured = activeTrack?.framesAnalysed;
+  const inMeasuredRange = !!source && !!measured?.length && frame >= measured[0] && frame <= measured[measured.length - 1];
+  const camera = solved && inMeasuredRange ? solved : null;
   const tReal = source && setup && activeRunner?.startFrame != null ? (source.frameTime(frame) - source.frameTime(activeRunner.startFrame)) / setup.slowMoFactor : null;
   const ghostState = ghost && tReal !== null ? ghostStateAt(ghost, tReal) : null;
   const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tReal, runnerDistanceAt(activeResult, setup, tReal)) : null;
@@ -451,37 +518,52 @@ export default function App() {
 
   const ghostNotice = (() => {
     if (!draft) return null;
-    if (draft.setup.cameraKind === 'pan') return 'On panning clips the ghost is drawn in Milestone 4 (it needs the camera model in the renderer). Gaps still show in the HUD.';
     if (!ghost) return ghostOptions.length ? 'No ghost selected.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first.`;
     if (activeRunner?.startFrame == null) return 'Mark the runner’s start so the ghost can sync to t = 0.';
+    if (!geometry && !still) {
+      if (draft.setup.cameraAnswered === false) return 'Say in Analyse whether the camera stood still (Tripod) or followed the runner (Panning).';
+      const bothEnds = (['start', 'finish'] as const).every((role) => draft.calibration.some((l) => l.role === role && hasFar(l)));
+      if (!bothEnds) return 'Place both ends of the start and finish lines below. The ghost needs them to know where the track is.';
+      if (!activeTrack) return 'Track the runner in Analyse. That also measures how the camera moved, which the ghost needs.';
+      if (!solved) return 'The camera position could not be worked out, so the ghost cannot be placed on the track. Check that both ends of each line sit on the paint, or add another mark.';
+      if (!inMeasuredRange) return 'The ghost appears between the start and the finish, where the camera movement was measured.';
+      if (activeResult?.confidence === 'low') return `The ghost’s place on the track is a rough estimate on this clip${activeResult.tracked && activeResult.tracked.distanceSigmaM > 0 ? ` (±${activeResult.tracked.distanceSigmaM.toFixed(1)} m)` : ''}. More lines make it firmer.`;
+      return null;
+    }
     if (!geometry) return 'Place the start and finish lines below to draw the ghost on the video.';
     if (!activeResult) return 'Mark the finish to see the live gap (model est.).';
     return null;
   })();
 
   // Tracking overlay: the active runner's torso path (merged with edits) and boxes at this frame.
-  const activeTrack = activeRunner ? tracks[activeRunner.id] ?? null : null;
+  const merged = useMemo(
+    () => (source && activeTrack && activeRunner ? mergeKeyframes(activeTrack.points, { manual: activeRunner.keyframes ?? [], deleted: activeRunner.deletedFrames ?? [] }, (n) => source.frameTime(n)) : null),
+    [source, activeTrack, activeRunner],
+  );
+  const series = useMemo(() => (merged ? buildTorsoSeries(merged) : null), [merged]);
+  const slowMo = setup?.slowMoFactor ?? 1;
+  const gaps = useMemo(
+    () => (source && merged && activeRunner?.startFrame != null && activeRunner.finishFrame != null && activeRunner.finishFrame > activeRunner.startFrame ? trackGaps(merged, activeRunner.startFrame, activeRunner.finishFrame, (n) => source.frameTime(n), slowMo) : []),
+    [source, merged, activeRunner?.startFrame, activeRunner?.finishFrame, slowMo],
+  );
   const trackDraw = useMemo(() => {
     if (!source || !draft) return null;
-    const boxes = draft.runners.flatMap((r, i) => {
-      const tr = tracks[r.id];
-      // Nearest tracked sample within 3 frames (tracking samples ~18 Hz between events).
-      let pt = null as TrackingData['points'][number] | null;
-      for (const q of tr?.points ?? []) if (Math.abs(q.frame - frame) <= 3 && (!pt || Math.abs(q.frame - frame) < Math.abs(pt.frame - frame))) pt = q;
-      if (!pt || (r.deletedFrames ?? []).includes(pt.frame)) return [];
-      const a = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
-      return [{ box: pt.box, color: i === active ? '#00E5FF' : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
-    });
-    if (!activeTrack || !activeRunner) return boxes.length ? { boxes, path: [], current: null, editable: false } : null;
-    const merged = mergeKeyframes(activeTrack.points, { manual: activeRunner.keyframes ?? [], deleted: activeRunner.deletedFrames ?? [] }, (n) => source.frameTime(n));
-    const series = buildTorsoSeries(merged);
     const tv = source.frameTime(frame);
+    const boxes = draft.runners.flatMap((r, i) => {
+      const deleted = r.deletedFrames ?? [];
+      const box = boxAt((tracks[r.id]?.points ?? []).filter((q) => !deleted.includes(q.frame)), tv, MAX_SEEN_GAP_S * draft.setup.slowMoFactor);
+      if (!box) return [];
+      const a = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
+      return [{ box, color: i === active ? '#00E5FF' : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
+    });
+    if (!merged || !activeRunner) return boxes.length ? { boxes, path: [], current: null, editable: false } : null;
     const manualHere = (activeRunner.keyframes ?? []).some((k) => k.frame === frame);
-    const current = series && tv >= series.tMin && tv <= series.tMax ? { x: series.x(tv), y: series.y(tv), manual: manualHere } : null;
+    const guessed = gaps.some((g) => frame > g.from && frame < g.to);
+    const current = series && tv >= series.tMin && tv <= series.tMax ? { x: series.x(tv), y: series.y(tv), manual: manualHere, guessed } : null;
     // On panning clips screen positions from other frames belong to other camera views: show neighbours only.
     const near = draft.setup.cameraKind === 'pan' ? merged.filter((m) => Math.abs(m.t - tv) <= 0.25 * draft.setup.slowMoFactor) : merged;
     return { boxes, path: near.map((m) => ({ x: m.x, y: m.y, manual: m.manual })), current, editable: editing };
-  }, [source, draft, tracks, frame, active, activeTrack, activeRunner, editing, squad]);
+  }, [source, draft, tracks, frame, active, merged, series, gaps, activeRunner, editing, squad]);
   const hasPointHere = !!activeRunner && (!!activeTrack?.points.some((p) => p.frame === frame && !(activeRunner.deletedFrames ?? []).includes(frame)) || (activeRunner.keyframes ?? []).some((k) => k.frame === frame));
   const onDeleteHere = () =>
     patchRunnerKeepSaved((r) => ({
@@ -490,18 +572,87 @@ export default function App() {
       deletedFrames: activeTrack?.points.some((p) => p.frame === frame) ? [...new Set([...(r.deletedFrames ?? []), frame])] : r.deletedFrames,
     }));
 
+  const editingLines = tab === 'ghosts' || placing !== null || (tab === 'analyse' && !!pan && !activeTrack);
+  // On a panning clip a tapped line is only right on its own frame; elsewhere the solved camera places it.
+  const NOWHERE = { x: NaN, y: NaN };
+  const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null));
   const overlay: StageOverlay = {
     geometry,
     paceLines:
-      ghost && ghostState && ghostsOn && geometry
-        ? [{ distanceM: ghostState.d, color: ghost.color, label: ghost.label, gapText: gapText ? `${gapText} est.` : null, gapColor, opacity: ghostState.opacity * opacity, heightM: ghost.heightM }]
+      ghost && ghostState && ghostsOn && (geometry || camera)
+        ? [
+            {
+              distanceM: ghostState.d,
+              color: ghost.color,
+              label: ghost.label,
+              gapText: gapText ? `${gapText} est.` : null,
+              edgeText: gap ? `${formatGapDistance(gap.distanceM)} est.` : null,
+              gapColor,
+              opacity: ghostState.opacity * opacity,
+              heightM: ghost.heightM,
+            },
+          ]
         : [],
-    calibration,
-    showCalibration: tab === 'ghosts' || placing !== null,
+    ground: camera ? { camera, t: videoT, runnerS: series && setup && activeResult && tReal !== null ? runnerDistanceAt(activeResult, setup, tReal) : null } : null,
+    calibration: calibration.map((l, i) => (shownHere[i] ? l : { ...l, near: NOWHERE, far: NOWHERE })),
+    showCalibration: editingLines,
+    projected:
+      camera && editingLines && source
+        ? projectLines(
+            calibration.filter((_, i) => !shownHere[i]),
+            camera,
+            (l) => {
+              const f = l.frame ?? activeRunner?.startFrame ?? null;
+              return f === null ? null : source.frameTime(f);
+            },
+            videoT,
+          )
+        : [],
     placing,
     track: trackDraw,
+    seedMark: tab === 'analyse' && activeRunner?.seed && !activeTrack && !seeding && activeRunner.seed.frame === frame ? activeRunner.seed : null,
     seeding,
   };
+
+  const onPlace = (p: { x: number; y: number }) => {
+    if (!draft || !source || !placing) return;
+    const r = placeLineTap(draft.calibration, placing, p, { pan: !!pan, frame, height: source.height });
+    updateDraft((d) => ({ ...d, calibration: r.lines }));
+    setPlacing(r.next);
+  };
+  const onLineDrag = (line: number, end: LineEnd, p: { x: number; y: number }, final: boolean) => {
+    if (!final) return setLineDrag({ line, end, p });
+    if (lineDrag) {
+      const d0 = lineDrag;
+      updateDraft((d) => ({
+        ...d,
+        calibration: d.calibration.map((l, i) => (i === d0.line ? { ...l, [d0.end]: d0.p, ...(d0.end === 'far' ? { farPlaced: true } : {}), frame: l.frame ?? frame } : l)),
+      }));
+    }
+    setLineDrag(null);
+  };
+  /** Frame where the runner is probably at a line, so the line is probably in view. */
+  const frameFor = (role: CalibrationLine['role'], distanceM: number): number | null => {
+    const r = activeRunner;
+    if (!r || !source || !setup) return null;
+    if (role === 'start') return r.startFrame;
+    if (role === 'finish') return r.finishFrame;
+    const known = r.anchors.find((a) => a.distanceM === distanceM)?.frame;
+    if (known !== undefined) return known;
+    const t = activeResult?.curve.find((c) => c.d >= distanceM)?.t;
+    if (t === undefined || r.startFrame === null) return null;
+    const tv = source.frameTime(r.startFrame) + t * setup.slowMoFactor;
+    const f = source.pts.findIndex((x) => x >= tv);
+    return f < 0 ? null : f;
+  };
+  const placingLine = placing ? calibration[placing.line] : undefined;
+  const placingText = (() => {
+    if (!placing) return null;
+    const name = placingLine?.role === 'finish' ? 'finish line' : placingLine?.role === 'mid' ? `${placingLine.distanceM} m mark` : setup?.event.startType === 'flying' ? 'fly line' : 'start line';
+    if (placing.end === 'near') return pan ? `Tap one end of the ${name} (step until you can see it)` : `Tap where the ${name} meets the near edge of the lane`;
+    if (pan && placingLine?.frame !== undefined && placingLine.frame !== frame) return `Go back to #${placingLine.frame} for the other end, or tap here to start the ${name} again`;
+    return pan ? `Now tap the other end of the ${name}` : `Now tap the lane’s far edge on the ${name}`;
+  })();
 
   // ---------------- Keyboard ----------------
 
@@ -619,18 +770,8 @@ export default function App() {
               <VideoStage
                 source={source}
                 overlay={overlay}
-                onCalibrationChange={(lines) =>
-                  updateDraft((d) => ({
-                    ...d,
-                    calibration: lines.map((l, i) => {
-                      const old = d.calibration[i];
-                      const moved = !old || old.near.x !== l.near.x || old.near.y !== l.near.y || old.far.x !== l.far.x || old.far.y !== l.far.y;
-                      // A line moved on a panning clip is positioned for the frame on screen.
-                      return { ...l, distanceM: old?.distanceM ?? l.distanceM, frame: moved ? frame : old?.frame };
-                    }),
-                  }))
-                }
-                onPlaced={() => setPlacing(null)}
+                onLineDrag={onLineDrag}
+                onPlace={onPlace}
                 onSeed={onSeed}
                 onTorso={onTorso}
               >
@@ -645,7 +786,7 @@ export default function App() {
                     <div className="pointer-events-none absolute right-2 top-2 flex flex-col items-end gap-1">
                       {liveSpeed !== null && (
                         <div className="rounded-md bg-black/65 px-2.5 py-1 text-right">
-                          <div className="micro !text-[9.5px]">speed · {activeResult?.method === 'tracked' ? 'tracked' : 'model est.'}</div>
+                          <div className="micro !text-[9.5px]">speed · {activeResult?.method === 'tracked' ? (activeResult.tracked?.leansOnModel ? 'model est.' : activeResult.confidence === 'low' ? 'tracked est.' : 'tracked') : 'model est.'}</div>
                           <div className="num text-sm">
                             {liveSpeed.toFixed(1)} m/s <span className="text-muted">{mpsToKmh(liveSpeed).toFixed(0)} km/h</span>
                           </div>
@@ -661,11 +802,13 @@ export default function App() {
                   </>
                 )}
                 {seeding && (
-                  <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full bg-ghost1 px-3 py-1 text-xs font-semibold text-bg">Tap the runner to track</div>
+                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-bg" data-testid="seed-prompt">
+                    {trackError ? 'No one found there. Tap the runner again' : 'Tap the runner’s body'}
+                  </div>
                 )}
-                {placing !== null && (
-                  <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full bg-ghost1 px-3 py-1 text-xs font-semibold text-bg">
-                    Tap where the {calibration[placing]?.distanceM ?? ''} m line meets the runner’s lane
+                {placingText && (
+                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-bg" data-testid="place-prompt">
+                    {placingText}
                   </div>
                 )}
                 <button className="landscape-only absolute right-2 bottom-16 z-10 h-11 w-11 items-center justify-center rounded-full bg-black/70" aria-label="Toggle panel" onPointerDown={(e) => e.stopPropagation()} onClick={() => setRailOpen((v) => !v)}>
@@ -681,6 +824,7 @@ export default function App() {
               rate={rate}
               timeLabel={`frame ${frame + 1}/${source.frameCount()} · ${source.frameTime(frame).toFixed(3)} s${tReal !== null ? ` · t ${tReal >= 0 ? '+' : ''}${tReal.toFixed(clockDec)} s` : ''}`}
               markers={markers}
+              tracked={merged?.length ? { from: activeRunner?.startFrame ?? merged[0].frame, to: activeRunner?.finishFrame ?? merged[merged.length - 1].frame, gaps } : null}
               onTogglePlay={togglePlay}
               onStep={step}
               onSeek={(n) => void seek(n)}
@@ -725,6 +869,7 @@ export default function App() {
                   anchorDist={anchorDist}
                   setAnchorDist={setAnchorDist}
                   openSquad={() => setModal('squad')}
+                  next={progress ? null : nextStep(draft.setup, activeRunner, draft.calibration, !!activeTrack)}
                 />
               )}
               {tab === 'analyse' && (
@@ -754,6 +899,10 @@ export default function App() {
                       setPlacing(null);
                     }
                   }}
+                  frameFor={frameFor}
+                  onSeek={(n) => void seek(n)}
+                  gaps={gaps}
+                  outdated={!!activeRunner && !!outdated[activeRunner.id]}
                   placing={placing}
                   setPlacing={(i) => {
                     setPlacing(i);
@@ -788,8 +937,11 @@ export default function App() {
                   setHud={setHud}
                   placing={placing}
                   setPlacing={setPlacing}
+                  frame={frame}
+                  frameFor={frameFor}
+                  onSeek={(n) => void seek(n)}
                   updateDraft={updateDraft}
-                  geometryKind={geometry?.kind ?? null}
+                  mapping={geometry?.kind ?? (solved ? 'camera' : null)}
                   notice={ghostNotice}
                 />
               )}

@@ -32,6 +32,8 @@ interface Props {
   anchorDist: string;
   setAnchorDist: (v: string) => void;
   openSquad: () => void;
+  /** The one thing to do next, or null. */
+  next: string | null;
 }
 
 export function AnalysePanel(p: Props) {
@@ -49,6 +51,11 @@ export function AnalysePanel(p: Props) {
 
   return (
     <div>
+      {p.next && (
+        <p className="mx-4 mt-3 rounded-md border border-ghost1/40 bg-ghost1/10 p-2 text-xs" data-testid="next-step">
+          <span className="font-semibold text-ghost1">Next:</span> {p.next}
+        </p>
+      )}
       <Section title="1 · Clip setup">
         <Field label="Event">
           <div className="flex gap-2">
@@ -145,11 +152,11 @@ export function AnalysePanel(p: Props) {
             Frame timestamps could not be read from this file, so frame times are measured while you play and step. Play the clip once at 1× before marking.
           </p>
         )}
-        <Field label="Camera">
-          <Segmented<'tripod' | 'pan'>
+        <Field label="Camera" hint="Panning: the camera turns, tilts or zooms to follow the runner. Tripod: it does not move at all.">
+          <Segmented<string>
             ariaLabel="Camera"
-            value={setup.cameraKind}
-            onChange={(v) => setSetup({ cameraKind: v })}
+            value={setup.cameraAnswered === false ? '' : setup.cameraKind}
+            onChange={(v) => setSetup({ cameraKind: v === 'tripod' ? 'tripod' : 'pan', cameraAnswered: true })}
             options={[
               { value: 'tripod', label: 'Tripod' },
               { value: 'pan', label: 'Panning' },

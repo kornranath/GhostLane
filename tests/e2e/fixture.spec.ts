@@ -77,6 +77,7 @@ test.describe('MediaPipe on real footage', () => {
             provider: videoProvider(source, client),
             fFull: focalFromHfov(source.width),
             widthFull: source.width,
+            heightFull: source.height,
             grayDownscale: grayDownscaleFor(source.width),
             cameraKind: spec.cameraKind,
             startType: spec.startType,
@@ -94,6 +95,7 @@ test.describe('MediaPipe on real footage', () => {
             athleteHeightM: spec.athleteHeightM ?? 1.75,
             f: focalFromHfov(source.width),
             cx: source.width / 2,
+            height: source.height,
           });
           client.dispose();
           return {
@@ -106,19 +108,89 @@ test.describe('MediaPipe on real footage', () => {
             total: run?.totalTimeS ?? null,
             unc: run?.uncertaintyS ?? null,
             mapping: run?.mapping ?? null,
+            splitLabel: run?.splitLabel ?? null,
             confidence: run?.confidence ?? null,
             coverage: run?.trackCoverage ?? null,
             peak: run?.stats.peakSpeedMps ?? null,
+            splits: (run?.splits ?? []).map((s: { distanceM: number; timeS: number }) => ({ distanceM: s.distanceM, timeS: s.timeS })),
             warnings: run?.warnings ?? [],
           };
         },
         { url: `/tests/fixtures/${encodeURIComponent(clip)}`, name: clip, spec },
       );
-      test.info().annotations.push({ type: 'tracking', description: JSON.stringify(res) });
-      expect(res.total, JSON.stringify(res)).not.toBeNull();
-      expect(res.coverage!, JSON.stringify(res)).toBeGreaterThan(0.6);
-      expect(res.panStatus).toBe(spec.cameraKind === 'tripod' ? 'tripod' : 'pan');
-      if (typeof spec.expectedTimeS === 'number') expect(Math.abs(res.total! - spec.expectedTimeS), JSON.stringify(res)).toBeLessThanOrEqual(res.unc! + 1e-9);
+      // Real errors against the sidecar's reference, always reported (also when the test passes).
+      const splits: { distanceM: number; timeS: number }[] = res.splits;
+      const ms = (x: number) => Math.round(x * 1000) / 1000;
+      const splitErrors = ((spec.expectedSplits ?? []) as { distanceM: number; timeS: number }[]).map((want) => {
+        const got = splits.find((s) => Math.abs(s.distanceM - want.distanceM) < 0.01);
+        return { distanceM: want.distanceM, errorS: got ? ms(got.timeS - want.timeS) : null };
+      });
+      const totalErrorS = res.total !== null && typeof spec.expectedTimeS === 'number' ? ms(res.total - spec.expectedTimeS) : null;
+      const report = JSON.stringify({ ...res, totalErrorS, splitErrors });
+      test.info().annotations.push({ type: 'tracking', description: report });
+      console.log(`${clip}: ${report}`);
+
+      expect(res.total, report).not.toBeNull();
+      // Soft, so one run reports every target that is missed.
+      expect.soft(res.panStatus, report).toBe(spec.cameraKind === 'tripod' ? 'tripod' : 'pan');
+      expect.soft(res.coverage!, report).toBeGreaterThan(0.85);
+      if (totalErrorS !== null) expect.soft(Math.abs(res.total! - spec.expectedTimeS), `total vs expected: ${report}`).toBeLessThanOrEqual(res.unc! + 1e-9);
+      const tolerance: number = spec.splitToleranceS ?? 0.1;
+      for (const e of splitErrors) {
+        expect.soft(e.errorS, `${e.distanceM} m split missing`).not.toBeNull();
+        if (e.errorS !== null) expect.soft(Math.abs(e.errorS), `${e.distanceM} m split is off by ${e.errorS} s`).toBeLessThanOrEqual(tolerance + 1e-9);
+      }
+    });
+
+    test(`coach flow with real taps: ${clip}`, async ({ page }) => {
+      const spec = JSON.parse(readFileSync(sidecar, 'utf8'));
+      test.skip(!spec.lines?.length || spec.cameraKind !== 'pan', 'Needs start and finish lines in the sidecar.');
+      await page.goto('/');
+      await page.locator('input[type=file][accept*="video"]').setInputFiles(join(FIXTURES, clip));
+      await expect(page.getByTestId('frame-label')).toBeVisible();
+      const to = async (frame: number) => {
+        await page.getByLabel('Scrub frames').fill(String(frame));
+        await expect(page.getByTestId('frame-label')).toContainText(`frame ${frame + 1}/`);
+        await page.waitForTimeout(150);
+      };
+      /** Tap a video pixel where it really is on the screen. */
+      const tap = async (q: { x: number; y: number }) => {
+        const at = await page.locator('video').evaluate((v: HTMLVideoElement, q) => {
+          const r = v.getBoundingClientRect();
+          return { x: r.left + (q.x / v.videoWidth) * r.width, y: r.top + (q.y / v.videoHeight) * r.height };
+        }, q);
+        await page.mouse.click(at.x, at.y);
+      };
+      await page.getByRole('tab', { name: 'Analyse' }).click();
+      await page.getByLabel('Event', { exact: true }).selectOption({ label: `${spec.distanceM} m` });
+      const slow = page.getByRole('radiogroup', { name: 'Slow motion factor' });
+      if (await slow.count()) await slow.getByRole('radio', { name: 'No', exact: true }).click();
+      await page.getByRole('radiogroup', { name: 'Camera', exact: true }).getByRole('radio', { name: 'Panning', exact: true }).click();
+      await to(spec.startFrame);
+      await page.getByTestId('mark-start').click();
+      await to(spec.finishFrame);
+      await page.getByTestId('mark-finish').click();
+      await to(spec.seed.frame);
+      await page.getByTestId('pick-runner').click();
+      await tap(spec.seed);
+      for (const l of spec.lines) {
+        const row = page.getByTestId(`line-${l.role}`);
+        await row.getByRole('button', { name: 'Place' }).click();
+        await to(l.frame);
+        await tap(l.near);
+        await tap(l.far);
+        await expect(row).toHaveAttribute('data-state', 'placed');
+      }
+      await page.getByTestId('track-runner').click();
+      await expect(page.getByTestId('track-summary')).toBeVisible({ timeout: 240_000 });
+      await to(Math.round((spec.startFrame + spec.finishFrame) / 2));
+      await page.screenshot({ path: test.info().outputPath('tracked.png') });
+      await page.getByRole('tab', { name: 'Results' }).click();
+      const shown = await page.getByTestId('result-time-0').innerText();
+      console.log(`${clip} in the app: ${shown.replace(/\s+/g, ' ')}`);
+      expect(Math.abs(parseFloat(shown) - spec.expectedTimeS), shown).toBeLessThanOrEqual(0.1);
+      await expect(page.getByTestId('speed-chart')).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath('results.png') });
     });
   }
 });

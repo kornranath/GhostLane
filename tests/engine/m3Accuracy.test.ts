@@ -12,6 +12,9 @@ import { runTracking, type TrackingData } from '../../src/engine/trackingPipelin
 import { measureRun, type MeasuredRun } from '../../src/engine/measure';
 import { modelTimeAtDistance, modelV } from '../../src/engine/sprintModel';
 
+/** Camera motion is measured at 640 px, as in the app. */
+const GRAY_DOWNSCALE = 2;
+
 interface Outcome {
   scene: SyntheticScene;
   tracking: TrackingData;
@@ -41,12 +44,14 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
       detections: async (fr) => syntheticDetections(scene, fr, REALISTIC_NOISE),
       gray: async (fr) => {
         renderSyntheticFrame(ctx, scene, fr);
-        return toGray(ctx.getImageData(0, 0, width, height).data, width, height, 4);
+        return toGray(ctx.getImageData(0, 0, width, height).data, width, height, GRAY_DOWNSCALE);
       },
     },
     fFull: f,
     widthFull: width,
-    grayDownscale: 4,
+    heightFull: height,
+    singleLook: true,
+    grayDownscale: GRAY_DOWNSCALE,
     cameraKind,
     startType: 'blocks',
   });
@@ -71,6 +76,7 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
     athleteHeightM: A.heightM,
     f,
     cx: width / 2,
+    height,
   });
   if (!run) throw new Error('measureRun returned null');
   return { scene, tracking, run };
