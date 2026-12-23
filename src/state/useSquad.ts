@@ -39,5 +39,9 @@ export function useSquad() {
     [runs],
   );
 
-  return { athletes, prs, runs, loaded, refresh, athleteById, runById, prRunFor, historyTaus };
+  // One object while nothing changed: results depend on it, and solving them again on every frame stops playback.
+  return useMemo(
+    () => ({ athletes, prs, runs, loaded, refresh, athleteById, runById, prRunFor, historyTaus }),
+    [athletes, prs, runs, loaded, refresh, athleteById, runById, prRunFor, historyTaus],
+  );
 }

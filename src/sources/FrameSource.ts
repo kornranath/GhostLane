@@ -42,6 +42,12 @@ export interface FrameSource {
   setRate(rate: number): void;
   /** Called on every presented frame (requestVideoFrameCallback, rAF fallback) and after seeks. */
   onFrame(cb: (frame: number) => void): () => void;
+  /**
+   * The picture on screen together with the frame it really is. A <video> and a canvas on top of it are not
+   * updated in step: drawing this picture and the overlay in one go is the only way to keep a ghost glued to the
+   * track while the camera pans. Null when the element itself is a canvas that is already in step.
+   */
+  grab?(): { image: CanvasImageSource; frame: number; close(): void } | null;
   /** Draw the current frame into a 2D context at the given size. */
   draw(ctx: CanvasRenderingContext2D, w: number, h: number): void;
   dispose(): void;

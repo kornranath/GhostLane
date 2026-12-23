@@ -32,6 +32,9 @@ export interface StageOverlay {
 interface Props {
   source: FrameSource;
   overlay: StageOverlay;
+  /** The overlay as it belongs on frame n. The stage draws picture and overlay together, for the frame that is
+   *  really on screen; React state may be a frame or two behind during playback. */
+  overlayAt: (frame: number) => StageOverlay;
   /** A handle is being dragged; `final` when it is let go. */
   onLineDrag: (line: number, end: LineEnd, p: { x: number; y: number }, final: boolean) => void;
   /** Tap while a line is being placed. */
@@ -50,10 +53,11 @@ type Drag =
   | { kind: 'pan'; pointerId: number; startX: number; startY: number; panX: number; panY: number }
   | null;
 
-export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTorso, children }: Props) {
+export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, onSeed, onTorso, children }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const pictureRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -61,8 +65,10 @@ export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTor
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ d: number; zoom: number; cx: number; cy: number; pan: { x: number; y: number } } | null>(null);
   const [loupeAt, setLoupeAt] = useState<{ x: number; y: number } | null>(null);
-  const overlayRef = useRef(overlay);
-  overlayRef.current = overlay;
+  /** The frame whose picture is on the canvas (sources that hand over their picture). */
+  const drawnRef = useRef<{ source: FrameSource; frame: number } | null>(null);
+  const overlayAtRef = useRef(overlayAt);
+  overlayAtRef.current = overlayAt;
 
   // Mount the source element.
   useLayoutEffect(() => {
@@ -126,15 +132,33 @@ export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTor
     const dpr = window.devicePixelRatio || 1;
     const w = c.clientWidth;
     const h = c.clientHeight;
-    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-      c.width = Math.round(w * dpr);
-      c.height = Math.round(h * dpr);
+    const fit = (q: HTMLCanvasElement) => {
+      if (q.width !== Math.round(w * dpr) || q.height !== Math.round(h * dpr)) {
+        q.width = Math.round(w * dpr);
+        q.height = Math.round(h * dpr);
+      }
+    };
+    fit(c);
+    const v = viewRef.current;
+    const shot = source.grab?.() ?? null;
+    const pic = pictureRef.current;
+    if (pic && shot) {
+      fit(pic);
+      const g = pic.getContext('2d')!;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.fillStyle = '#000';
+      g.fillRect(0, 0, w, h);
+      g.drawImage(shot.image, v.tx, v.ty, source.width * v.k, source.height * v.k);
     }
+    // No picture to be had right now (mid-seek): the old one stays, and so does what belongs on it.
+    if (shot) drawnRef.current = { source, frame: shot.frame };
+    const shownFrame = drawnRef.current?.source === source ? drawnRef.current.frame : source.currentFrame();
+    shot?.close();
+    c.dataset.frame = String(shownFrame);
     const ctx = c.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    const ov = overlayRef.current;
-    const v = viewRef.current;
+    const ov = overlayAtRef.current(shownFrame);
     if (ov.projected?.length) drawProjectedLines(ctx, v, ov.projected);
     if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry.at(p.distanceM), p);
     else if (ov.ground && ov.paceLines.length) {
@@ -164,7 +188,7 @@ export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTor
   loupeRef.current = loupeAt;
 
   // Redraw on every presented frame and whenever inputs change.
-  useEffect(() => source.onFrame(() => requestAnimationFrame(draw)), [source, draw]);
+  useEffect(() => source.onFrame(draw), [source, draw]);
   useEffect(() => {
     const id = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(id);
@@ -308,6 +332,7 @@ export function VideoStage({ source, overlay, onLineDrag, onPlace, onSeed, onTor
       data-testid="stage"
     >
       <div ref={mediaRef} className="absolute inset-0" />
+      <canvas ref={pictureRef} className="pointer-events-none absolute inset-0 h-full w-full" hidden={!source.grab} data-testid="picture" />
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="overlay" />
       {zoom > 1 && (
         <button

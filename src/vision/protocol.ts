@@ -12,7 +12,7 @@ export interface VisionAssets {
 
 export type VisionRequest =
   | { id: number; type: 'init'; assets: VisionAssets; preferGpu: boolean }
-  | { id: number; type: 'detect'; frame: number; bitmap: ImageBitmap; grayDownscale: number; tiles: boolean; rois?: Box[] }
+  | { id: number; type: 'detect'; frame: number; bitmap: ImageBitmap; grayDownscale: number; tiles: boolean; rois?: Box[]; pack?: boolean; bystanders?: Box[] }
   | { id: number; type: 'dispose' };
 
 export type VisionErrorCode = 'models-missing' | 'init-failed' | 'detect-failed';

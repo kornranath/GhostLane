@@ -32,18 +32,30 @@ src/
                   straight lane; project / groundAt / distanceOf / sigmaS; poseAt
     motion.ts     older block-matching pan estimate (GrayImage, toGray; the 1D fallback path)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
-    follower.ts   follows one runner: robust motion fit in background-stabilised coordinates, position + colour +
+    pack.ts       follows EVERYBODY who runs, all at once (panning and still cameras). With the camera path every viewing
+                  direction lies in one fixed frame; around the track's direction (found from the runners, no lines
+                  needed; seen from low down only the constant body size tells it) a runner keeps one angle (the lane) and
+                  advances smoothly along the other. Safe fragments → joined by lane, position, kit, size (longer
+                  claims are weighed before a short gap is closed; a tie stays a gap) → every frame reassigned with
+                  two-sided predictions. A track whose lane level jumps is cut; boxes that fuse two bodies are ignored.
+                  Zoom errors of the camera path (everybody grows and the lanes spread at once: up to 1.4× near the
+                  finish of the broadcast clip) are estimated from all runners and divided out
+    packSearch.ts where to look: the pack's shared speed against the background, windows across the whole picture
+    follower.ts   (fallback when the camera path fails, and for the demo) follows one runner: robust motion fit in background-stabilised coordinates, position + colour +
                   size + lane; tracker.ts wraps it for offline association
     laneGuide.ts  the runner's lane as a plane through the camera: rejects neighbours in the same kit
     sampling.ts   adaptive frame plan (≈18 Hz real time; every frame ±0.25 s around start/finish/anchors; 1 s margins)
     keyframes.ts  tracked points + coach edits (manual / deleted) → PCHIP torso series
     colour.ts     kit colour signature from RGBA pixels
-    trackingPipeline.ts two passes: camera over the whole range in time order, then the runner outwards from the tap
-                  (search windows, up to three looks) → TrackingData (poses, k1, points); first-movement suggestion
+    trackingPipeline.ts two passes: camera over the whole range in time order, then the whole pack outwards from the tap
+                  (~15 Hz mid-race; every frame in the first second, the last 0.8 s and around the tap) → TrackingData (poses, k1, points of the
+                  chosen runner, `pack` = everybody). trackAt picks the tapped one; another runner of the same clip
+                  needs no new tracking. First-movement suggestion
     measure.ts    TrackingData + lines + marks → distance map (projective / camera tripod / camera pan / runner-relative),
                   events, curve, splits, confidence
   vision/       vision.worker.ts (MediaPipe ObjectDetector + PoseLandmarker, GPU→CPU, tiles, per-person pose crops,
-                gray frames), visionClient (promise API), providers (video via worker; synthetic demo), protocol
+                gray frames; pack mode keeps overlapping people), visionClient (promise API; a second worker on strong
+                machines), providers (video via worker; synthetic demo), protocol
   sources/      FrameSource interface; mp4Pts (incremental mp4box read; fragmented MP4 read directly from moof/trun); VideoFileSource (PTS table, rVFC
                 offset check, observed-timing fallback, cannotShow); syntheticScene (pure geometry + ground truth);
                 syntheticRender (DOM-free canvas drawing, also used in Node tests via @napi-rs/canvas);
@@ -51,7 +63,8 @@ src/
                 Demo fingerprints carry DEMO_SCENE_VERSION.
   storage/      IndexedDB via idb: schema v2 (v2 adds `tracks`: per-clip tracking cache), migrations,
                 delete-athlete cascade (runs, PRs, tracks, seeds/keyframes), demo cleanup
-  render/       paceLineGeometry, groundGhost, trackOverlay (pure); ghostRig (canvas: pace line, calibration handles, loupe, tracking overlay)
+  render/       paceLineGeometry, groundGhost, trackOverlay (pure); ghostRig (canvas: pace line, calibration handles, loupe, tracking overlay).
+                VideoStage draws the picture itself (FrameSource.grab) and the overlay for that very frame in one go
   state/        analysis (pure: marks → time, ±, model curve; tracked results via measure; PR comparison; Run record);
                 lines (two-tap line placement, "what next" prompt); regrid (drafts made on a guessed frame grid);
                 demo (seed squad + PRs, demo drafts); useSquad (IndexedDB-backed squad hook)
@@ -97,7 +110,22 @@ tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied foo
 - **Pixel height uses optical-axis depth, not range** (see Deviations): `z = L·cos(φ − θ)/cos φ`,
   `hPx = f·H·postureFactor / z`.
 
+## Playback and overlays
+
+The picture and everything drawn on it must come from the same frame. A `<video>` element updates on its own schedule and
+React state one or more refreshes later, so an overlay drawn from state trembles against a panning picture. VideoStage
+therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoFrame: carries its own timestamp) and calls
+`overlayAt(thatFrame)`. Never position anything on the picture from the React `frame` state.
+- Mid-seek there is no picture to copy (`readyState` 1) although the frame callback has already announced the new frame.
+  `grab()` then returns null, the old picture and its overlay stay, and the `seeked` event triggers the redraw.
+- Everything App derives must keep its identity between frames. `useSquad` once returned a new object per render, which
+  solved the camera and the speed curve again on every frame (27 instead of 120 refreshes a second).
+- Frames Chrome cannot show (`cannotShow`) appear as the next one; the overlay is then drawn for that next one, as it should.
+
 ## Known modelling gaps
+
+- **Runners who cannot be told apart:** a tap on someone hidden behind a neighbour can pick the neighbour; same-kit
+  runners bunched at the finish, and runners still in the blocks, are often not found at all (gap or "nobody").
 
 - **Camera tilt moves screen x.** The brief's model is yaw-only. A camera tilted down by p sees a point at
   height Z with `x = cx + f·xc / (zc·cos p + (h_cam − Z)·sin p)`. M3 estimates pitch per keyframe but the
@@ -183,17 +211,27 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
    The yaw-only solver stays as the fallback and for tripods.
 19. **Identity uses the lane, not only IoU + size + colour** (§4.2): neighbours wear the same kit and overlap.
 20. **The coach's finish frame softly constrains the camera solve** (about half a frame of running).
+21. **All runners are followed, not one** (§4.2 describes associating detections with the seeded runner). Following one
+   person jumps to a neighbour whenever two overlap: whoever is easier to see wins. Explained together, a neighbour's
+   detection belongs to the neighbour. Where a runner is hidden the track has a gap (interpolated), never a guess.
 
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
-| Clip | Coverage | Total | Reference | 10 m splits |
-|---|---|---|---|---|
-| Broadcast 100 m, 25 fps | 0.90–0.95 | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.05 s of the official laser splits (0.13 s without the shape prior) |
-| Stand video 100 m, 29.97 fps | 0.95–0.98 | 10.82 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference |
+| Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner, 5–6 moments |
+|---|---|---|---|---|---|
+| Broadcast 100 m, 25 fps | 0.80–0.82 (**target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.07 s of the official laser splits | 1 of 40 on somebody else, 1 on nobody |
+| Stand video 100 m, 29.97 fps | 0.91–0.95 | 10.82 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference | 1 of 38 on somebody else |
 
-The broadcast clip was used during development, so it is not a blind test. Detections vary slightly between runs (GPU).
+Coverage is the share of analysed frames with a reading. The broadcast clip misses its target, and the footage test fails on it:
+the detector does not recognise a crouched, blurred runner in the first 0.7 s, where every frame is analysed; a tighter
+search window found only a few more. The gaps are interpolated.
+
+Both clips were used during development, so this is not a blind test. Detections vary slightly between runs (GPU).
 
 ## Testing notes
+
+- Changing `pack.ts`: one clip proves nothing, results flip on tiny changes. Score many versions of the same detections
+  (all / even / odd frames, 10% dropped at random) and count tracks that touch two runners before anything else.
 
 - Engine + analysis + mp4 parsing: `tests/engine/*.test.ts` (Vitest, Node). `mp4Pts.test.ts` builds a
   phone-shaped MP4 by hand (moov at end, VFR, ctts, elst) because there is no ffmpeg here.
@@ -204,7 +242,8 @@ The broadcast clip was used during development, so it is not a blind test. Detec
 - `tests/e2e/vision.spec.ts` starts both real models in the built worker (GPU preferred, and CPU), runs one
   frame, closes them and asserts no request leaves the origin. It makes no accuracy claim.
 - `fixture.spec.ts` also plays the coach on each clip: opens the file, marks, taps the runner and the lines with real
-  mouse clicks, tracks, reads the result. Run it after touching VideoStage or layout: the demo is a canvas and
+  mouse clicks, tracks, reads the result, then plays the clip with a ghost and checks that every sampled picture is the frame the ghost
+  was drawn for. With `runners` in the sidecar it also taps everybody at several moments: at most 1 in 10 may go wrong. Run it after touching VideoStage or layout: the demo is a canvas and
   hid a CSS bug that made taps on real videos miss.
 - E2E uses its own preview port (4183, never reused): Vite's default 4173 may belong to another project.
 - M3 accuracy targets: `tests/engine/m3Accuracy.test.ts` renders real frames with @napi-rs/canvas for pan

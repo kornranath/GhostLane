@@ -37,9 +37,12 @@ Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 - [x] Model files in `public/models/`; both start and run in the built worker (GPU and CPU), outside requests blocked
 - [x] Real footage (two panning 100 m clips): exact timing of fragmented MP4s, camera pass (pan, tilt, zoom, lens),
       lane-aware runner following, 3D track camera, two-tap lines, pace-line ghost on panning clips
+- [x] Follow the whole pack instead of one runner (fixes tracks jumping to a neighbour); tap anybody, at any moment
+- [x] Picture and overlay drawn together from the same video frame (fixes the trembling ghost)
 - [x] **STOP: report** ← we are here (waiting for a test on your own clips and phone)
 
-M3 notes: results and limits on real footage are in CLAUDE.md. Tracking a 10 s race takes 1–2 minutes on a laptop;
+M3 notes: results and limits on real footage are in CLAUDE.md. Tracking a 10 s race takes 1–3 minutes on a laptop
+(more with a crowd in the picture), other runners of the same clip are then instant;
 speed on phones is untested.
 
 ## M4 — Ghost studio and HUD

@@ -46,6 +46,8 @@ table, counted from 0.
 | `expectedTimeS` | Optional reference total **from first movement**, not from the gun: subtract the reaction time from an official time. The tracked total must be within the app's reported ± of it. |
 | `expectedSplits`, `splitToleranceS` | Optional reference split times, also from first movement. Tolerance defaults to 0.10 s. |
 
+| `runners` | Optional: `{ "<frame>": { "<lane>": { "x": …, "y": … } } }`, the torso of every runner you can make out on a few frames across the race. Each of them is then tapped, and the track must stay on that runner at all the others (at most one tap in ten may fail: some are hidden behind a neighbour just then). |
+
 The test does not read these keys; they are for checking by hand and for scripts: `earlySeed` (a second torso
 point just after the start), `laneCheck` (`frame`, `line`, `points`: 4–6 points along one straight lane line,
 which a solved camera must place at a constant distance across the track), `expectedTimeUncertaintyS` and

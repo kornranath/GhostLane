@@ -96,7 +96,7 @@ async function init(id: number, req: Extract<VisionRequest, { type: 'init' }>) {
 }
 
 /** Person boxes from the full frame plus overlapping tiles (small, distant runners), merged by NMS. */
-function detectPeople(bitmap: ImageBitmap, tiles: boolean, rois?: Box[]): { box: Box; score: number }[] {
+function detectPeople(bitmap: ImageBitmap, tiles: boolean, rois?: Box[], pack = false): { box: Box; score: number }[] {
   const W = bitmap.width;
   const H = bitmap.height;
   const found: { box: Box; score: number }[] = [];
@@ -112,6 +112,12 @@ function detectPeople(bitmap: ImageBitmap, tiles: boolean, rois?: Box[]): { box:
     for (const d of res.detections) {
       const b = d.boundingBox;
       if (!b) continue;
+      // Somebody cut in half by the edge of a window is seen whole in the next one.
+      if (pack) {
+        const e = 0.012 * sw;
+        const cut = (sx > 0 && b.originX < e) || (sy > 0 && b.originY < e) || (sx + sw < W && b.originX + b.width > sw - e) || (sy + sh < H && b.originY + b.height > sh - e);
+        if (cut) continue;
+      }
       found.push({ box: { x: sx + b.originX, y: sy + b.originY, w: b.width, h: b.height }, score: d.categories[0]?.score ?? 0 });
     }
   };
@@ -135,7 +141,8 @@ function detectPeople(bitmap: ImageBitmap, tiles: boolean, rois?: Box[]): { box:
       const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
       return (ix * iy) / Math.max(1, a.w * a.h);
     };
-    if (kept.some((k) => iou(k.box, f.box) > 0.45 || contained(f.box, k.box) > 0.8)) continue;
+    // In a pack, overlapping runners are the interesting case: keep every distinct reading and let the tracker decide.
+    if (kept.some((k) => (pack ? iou(k.box, f.box) > 0.7 : iou(k.box, f.box) > 0.45 || contained(f.box, k.box) > 0.8))) continue;
     kept.push(f);
   }
   return kept;
@@ -186,8 +193,9 @@ function detect(id: number, req: Extract<VisionRequest, { type: 'detect' }>) {
   const bitmap = req.bitmap;
   try {
     if (!detector || !pose) throw new Error('Vision worker is not initialised');
-    let people = detectPeople(bitmap, req.tiles, req.rois).filter((p) => p.box.h >= 12);
-    if (req.rois?.length) {
+    let people = detectPeople(bitmap, req.tiles, req.rois, req.pack).filter((p) => p.box.h >= 12);
+    if (req.pack) people = people.slice(0, 32);
+    else if (req.rois?.length) {
       // Keep the people nearest the middle of the search window (where the runner is expected), not the
       // highest scores: a spectator can easily score better.
       const r = req.rois[0];
@@ -195,7 +203,9 @@ function detect(id: number, req: Extract<VisionRequest, { type: 'detect' }>) {
       people = people.sort((a, b) => far(a) - far(b)).slice(0, 4);
     } else people = people.slice(0, 24);
     // In a search window the runner is almost always among the three people nearest its middle.
-    const dets = people.map((p, i) => poseAndColour(bitmap, p, !req.rois?.length || i < 3));
+    // The pose costs more than the detection: skip it for people known to stand around.
+    const still = (b: Box) => (req.bystanders ?? []).some((o) => Math.abs(o.x + o.w / 2 - b.x - b.w / 2) < 0.12 * b.h && Math.abs(o.y + o.h / 2 - b.y - b.h / 2) < 0.12 * b.h);
+    const dets = people.map((p, i) => poseAndColour(bitmap, p, req.pack ? !still(p.box) : !req.rois?.length || i < 3));
     if (req.rois?.length) {
       // Following the runner: the background frame is not used, and reading it back is slow.
       post({ id, type: 'result', frame: req.frame, dets, gray: null, ms: performance.now() - t0 });

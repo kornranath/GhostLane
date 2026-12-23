@@ -145,6 +145,10 @@ export class VideoFileSource implements FrameSource {
         this.rvfcId = v.requestVideoFrameCallback!(tick);
       };
       this.rvfcId = v.requestVideoFrameCallback(tick);
+      // After a seek the frame is announced before its picture can be read (readyState is still 1): say it again then.
+      v.addEventListener('seeked', () => {
+        if (!this.disposed) this.emit();
+      });
     } else {
       const loop = () => {
         if (this.disposed) return;
@@ -228,6 +232,21 @@ export class VideoFileSource implements FrameSource {
   }
   setRate(rate: number) {
     this.element.playbackRate = rate;
+  }
+  /** The picture knows its own timestamp (WebCodecs); without that, the last presented frame is assumed. */
+  grab() {
+    if (this.element.readyState < 2) return null;
+    if (typeof VideoFrame !== 'undefined') {
+      try {
+        const image = new VideoFrame(this.element);
+        const tol = this.timingMode === 'observed' ? 0.25 / this.fileFps : 0.001;
+        const frame = image.timestamp === null ? this.frame : frameIndexAtTime(this.pts, image.timestamp / 1e6 - this.ptsOffset + tol);
+        return { image, frame, close: () => image.close() };
+      } catch {
+        // Some browsers refuse some codecs here; the element can still be drawn.
+      }
+    }
+    return { image: this.element, frame: this.frame, close: () => undefined };
   }
   onFrame(cb: (frame: number) => void) {
     this.listeners.add(cb);

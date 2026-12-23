@@ -45,6 +45,11 @@ export function videoProvider(source: FrameSource, client: VisionClient): Tracki
   };
   return {
     detections: async (f, rois) => (await run(f, rois)).dets,
+    crowd: async (f, windows, bystanders) => {
+      const r = await client.crowd(f, await frame(f), windows, bystanders);
+      lastMs = r.ms;
+      return r.dets;
+    },
     gray: async (f) => (await run(f, [])).gray,
     unavailable: (f) => source.cannotShow?.(f) ?? false,
     prepare: (f) => void frame(f).catch(() => undefined),

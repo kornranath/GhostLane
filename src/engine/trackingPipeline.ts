@@ -3,10 +3,12 @@
 // rendered pixels). Output is JSON-serialisable so it can be cached per video.
 //
 // Two passes. First the camera, in time order over the whole range: background motion between neighbouring (and
-// some older) frames, then one consistent path of rotations and zoom (cameraPath.ts). Then the runner, outwards
-// from the tapped frame: predict where they will be from that path, search only there, associate. The camera
-// pass must not start at the tap: in the middle of a fast pan the runners and graphics, which stay put on
-// screen, are easily mistaken for the background. It is also reused when a second runner is tracked.
+// some older) frames, then one consistent path of rotations and zoom (cameraPath.ts). Then the runners. Everybody
+// who runs is detected (packSearch.ts) and followed together (pack.ts), and the tap only says which of them is
+// wanted: following one person alone jumps to a neighbour whenever two overlap. The camera pass must not start at
+// the tap: in the middle of a fast pan the runners and graphics, which stay put on screen, are easily mistaken for
+// the background. Camera and tracks are reused when another runner is tapped. If the camera motion could not be
+// measured, the older single-runner follower (follower.ts) is used.
 
 import type { Box, Detection, TrackPoint } from './tracker';
 import { pickSeed, torsoFromBox } from './tracker';
@@ -17,11 +19,15 @@ import { apply, distort, mul, solveCameraPath, undistort, transpose, type Camera
 import type { GrayImage } from './motion';
 import { poseAt } from './trackCamera';
 import { LaneGuide } from './laneGuide';
+import { followPack, type PackFrame } from './pack';
+import { PackWatch } from './packSearch';
 import { median } from './numeric';
 
 export interface TrackingProvider {
   /** People in a frame. `rois` (video pixels) limits the search to those windows; undefined = whole frame. */
   detections(frame: number, rois?: Box[]): Promise<Detection[]>;
+  /** Everybody in these windows, overlapping people included. Without it only the tapped runner is followed. */
+  crowd?(frame: number, windows: Box[], bystanders?: Box[]): Promise<Detection[]>;
   /** Downscaled grayscale frame for camera motion, or null if unavailable. */
   gray(frame: number): Promise<GrayImage | null>;
   /** After a frame was fetched: true if the browser could not display it and gave a neighbour's picture. */
@@ -47,9 +53,11 @@ export interface PoseSample extends CameraPose {
 export type PanStatus = 'tripod' | 'pan' | 'failed';
 
 export interface TrackingData {
-  version: 3;
+  version: 5;
   seed: { frame: number; x: number; y: number };
   points: TrackPoint[];
+  /** Everybody who was followed, the chosen runner included. Empty when only one was followed. */
+  pack: TrackPoint[][];
   framesAnalysed: number[];
   /** Frames not analysed for the runner: identical to the one before (e.g. 25 fps footage stored at 30 fps), or
    *  not displayable by this browser. */
@@ -69,7 +77,7 @@ export interface TrackingData {
   createdAt: number;
 }
 
-export const TRACKING_VERSION = 3;
+export const TRACKING_VERSION = 5;
 
 export interface TrackingInput {
   pts: readonly number[];
@@ -246,7 +254,7 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
 }
 
 /** Where a background point seen at time ta appears at time tb, and how much larger. */
-function backgroundWarp(poses: readonly PoseSample[], k1: number, cx: number, cy: number, ta: number, tb: number): { map: (x: number, y: number) => { x: number; y: number }; zoom: number } {
+export function backgroundWarp(poses: readonly PoseSample[], k1: number, cx: number, cy: number, ta: number, tb: number): { map: (x: number, y: number) => { x: number; y: number }; zoom: number } {
   if (!poses.length) return { map: (x, y) => ({ x, y }), zoom: 1 };
   const A = poseAt(poses, ta);
   const B = poseAt(poses, tb);
@@ -261,10 +269,42 @@ function backgroundWarp(poses: readonly PoseSample[], k1: number, cx: number, cy
   };
 }
 
+/** The track of the person at a spot in a frame, from the tracks of everybody. */
+export function trackAt(pack: readonly TrackPoint[][], seed: { frame: number; x: number; y: number }): TrackPoint[] | null {
+  let best: TrackPoint[] | null = null;
+  let least = 0.45; // body heights: a tap may be on the head or the thigh
+  for (const track of pack) {
+    let b = track.findIndex((p) => p.frame >= seed.frame);
+    if (b < 0) b = track.length - 1;
+    const a = track[b].frame > seed.frame && b > 0 ? b - 1 : b;
+    const A = track[a];
+    const B = track[b];
+    if (Math.min(Math.abs(A.frame - seed.frame), Math.abs(B.frame - seed.frame)) > 12) continue;
+    const u = B.frame > A.frame ? (seed.frame - A.frame) / (B.frame - A.frame) : 0;
+    const h = A.box.h + u * (B.box.h - A.box.h);
+    const dx = (A.torso.x + u * (B.torso.x - A.torso.x) - seed.x) / h;
+    const dy = (A.torso.y + u * (B.torso.y - A.torso.y) - seed.y) / h;
+    // Up and down matters less than sideways; prefer the longer of two readings of one person.
+    const e = Math.hypot(dx, 0.6 * dy) + (A.frame === seed.frame || B.frame === seed.frame ? 0 : 0.05) - Math.min(0.05, track.length / 4000);
+    if (e < least) {
+      least = e;
+      best = track;
+    }
+  }
+  return best;
+}
+
 export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   const { pts, provider, seed } = input;
   const plan = planSampling(pts, input.slowMo, [input.startFrame, input.finishFrame, ...input.anchorFrames], { baseHz: 30 });
   const camFrames = plan.keyframes;
+
+  // Everybody was followed before: only the choice of runner is new.
+  const prior = input.previous;
+  if (prior?.pack.length && prior.framesAnalysed.length && prior.framesAnalysed[0] <= plan.frames[0] && prior.framesAnalysed[prior.framesAnalysed.length - 1] >= plan.frames[plan.frames.length - 1]) {
+    const points = trackAt(prior.pack, seed);
+    if (points) return { ...prior, seed, points, startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo), createdAt: Date.now() };
+  }
 
   // The tapped person first, so a bad tap is reported at once rather than after the camera pass.
   const seedDet = pickSeed((await provider.detections(seed.frame, seedWindows(seed, input.widthFull))).filter((d) => near(d.box, seed)), seed);
@@ -288,6 +328,19 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   const si = frames.indexOf(seed.frame);
   const captured = captureTimes(camFrames, pts, repeated);
   const timeOf = (f: number) => captured.get(f) ?? pts[f];
+  const cx = input.widthFull / 2;
+  const cy = input.heightFull ? input.heightFull / 2 : (input.widthFull * 9) / 32;
+
+  let pack: TrackPoint[][] = [];
+  let chosen: TrackPoint[] | null = null;
+  let looked = frames;
+  if (provider.crowd && camera.status !== 'failed') {
+    looked = thinOut(frames, pts, input.slowMo, input, seed.frame);
+    pack = await followEverybody(input, camera, looked, seedDet, timeOf, (n) => input.onProgress?.(before + n, before + looked.length, 'runner'));
+    chosen = trackAt(pack, seed);
+    if (!chosen) looked = frames;
+  }
+
   const seedPoint: TrackPoint = {
     frame: seed.frame,
     t: pts[seed.frame],
@@ -297,9 +350,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     source: 'detect',
     cost: 0,
   };
-  const points: TrackPoint[] = [seedPoint];
-  const cx = input.widthFull / 2;
-  const cy = input.heightFull ? input.heightFull / 2 : (input.widthFull * 9) / 32;
+  const points: TrackPoint[] = chosen ? [...chosen] : [seedPoint];
   const base = camera.status === 'failed' ? FOLLOWER_DEFAULTS : CAMERA_AWARE;
   // Not in the first strides out of the blocks: the torso is still rising.
   const guide = camera.poses.length ? new LaneGuide(cx, cy) : null;
@@ -309,7 +360,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   };
   learn(seedPoint);
   let done = before + 1;
-  for (const dir of [1, -1] as const) {
+  for (const dir of chosen ? [] : ([1, -1] as const)) {
     const follower = new RunnerFollower({ ...seedPoint, t: timeOf(seed.frame) }, seedDet.hist, { ...base, maxGapS: base.maxGapS * input.slowMo });
     for (let i = si + dir; i >= 0 && i < frames.length; i += dir) {
       if (input.signal?.aborted) throw new TrackingCancelled('Tracking cancelled');
@@ -351,7 +402,8 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     version: TRACKING_VERSION,
     seed,
     points,
-    framesAnalysed: frames,
+    pack: chosen ? pack : [],
+    framesAnalysed: looked,
     repeated: camera.repeated,
     pans,
     poses: camera.poses,
@@ -362,6 +414,76 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo),
     createdAt: Date.now(),
   };
+}
+
+/**
+ * Between the marks about 15 frames a second are enough to follow a pack, and a thorough look at half the frames
+ * tells people apart better than a quick look at all of them. Every frame around the marks, where time is read, while
+ * they rise from the blocks (bent double, hard to detect), and into the finish, where they bunch up on the screen.
+ */
+function thinOut(frames: readonly number[], pts: readonly number[], slowMo: number, marks: { startFrame: number; finishFrame: number; anchorFrames: readonly number[] }, seed: number): number[] {
+  const around = (frame: number, before: number, after: number) => [pts[frame] / slowMo - before, pts[frame] / slowMo + after];
+  // Around the tap too: that is where the search finds out how fast everybody moves.
+  const every = [around(marks.startFrame, 0.25, 1), around(marks.finishFrame, 0.8, 0.25), around(seed, 0.5, 0.5), ...marks.anchorFrames.map((f) => around(f, 0.25, 0.25))];
+  const out: number[] = [];
+  let last = -Infinity;
+  for (const f of frames) {
+    const t = pts[f] / slowMo;
+    const dense = every.some(([from, to]) => t >= from && t <= to);
+    if (dense || t - last >= 1 / 15 - 0.004) {
+      out.push(f);
+      last = t;
+    }
+  }
+  return out;
+}
+
+/** Detect the whole pack in every frame, outwards from the tap, then follow everybody at once. */
+async function followEverybody(
+  input: TrackingInput,
+  camera: CameraMotion,
+  frames: readonly number[],
+  seedDet: Detection,
+  timeOf: (frame: number) => number,
+  progress: (done: number) => void,
+): Promise<TrackPoint[][]> {
+  const { pts, provider, seed } = input;
+  const width = input.widthFull;
+  const height = input.heightFull ?? (width * 9) / 16;
+  const si = frames.indexOf(seed.frame);
+  const found = new Map<number, Detection[]>();
+  let done = 0;
+  for (const dir of [1, -1] as const) {
+    const watch = new PackWatch(seedDet.box, pts[seed.frame] / input.slowMo);
+    for (let i = dir > 0 ? si : si - 1; i >= 0 && i < frames.length; i += dir) {
+      if (input.signal?.aborted) throw new TrackingCancelled('Tracking cancelled');
+      const fr = frames[i];
+      if (i !== si) {
+        const { map, zoom } = backgroundWarp(camera.poses, camera.k1, width / 2, height / 2, pts[frames[i - dir]], pts[fr]);
+        watch.advance(timeOf(fr) / input.slowMo, map, zoom);
+      }
+      const windows = watch.windows(width, height);
+      const ahead = frames[i + dir];
+      if (ahead !== undefined) provider.prepare?.(ahead);
+      if (windows.length) {
+        const dets = await provider.crowd!(fr, windows, watch.bystanders());
+        found.set(fr, dets);
+        watch.update(dets);
+      }
+      progress(++done);
+    }
+  }
+  const still: CameraPose = { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], f: input.fFull };
+  const packFrames: PackFrame[] = frames.map((f) => ({
+    frame: f,
+    t: timeOf(f) / input.slowMo,
+    pose: camera.poses.length ? poseAt(camera.poses, pts[f]) : still,
+    dets: found.get(f) ?? [],
+  }));
+  // One to three seconds of pure computing: let the page show its progress first.
+  await new Promise((r) => setTimeout(r, 30));
+  const res = followPack(packFrames, { width, height, k1: camera.k1 });
+  return (res?.tracks ?? []).map((tr) => tr.points.map((p) => (Math.abs(timeOf(p.frame) - pts[p.frame]) > 1e-6 ? { ...p, t: pts[p.frame], tc: timeOf(p.frame) } : { ...p, t: pts[p.frame] })));
 }
 
 const near = (b: Box, p: { x: number; y: number }) => p.x >= b.x - 0.35 * b.w && p.x <= b.x + 1.35 * b.w && p.y >= b.y - 0.2 * b.h && p.y <= b.y + 1.2 * b.h;

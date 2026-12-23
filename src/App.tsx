@@ -505,16 +505,25 @@ export default function App() {
   const still = draft?.setup.cameraKind === 'tripod' || activeTrack?.panStatus === 'tripod';
   const geometry = useMemo(() => (still ? buildPaceLineGeometry(calibration) : null), [calibration, still]);
   // Moving camera: only within the stretch where its motion was measured.
-  const videoT = source ? source.frameTime(frame) : 0;
   const solved = geometry ? null : activeResult?.tracked?.trackCamera ?? null;
   const measured = activeTrack?.framesAnalysed;
-  const inMeasuredRange = !!source && !!measured?.length && frame >= measured[0] && frame <= measured[measured.length - 1];
-  const camera = solved && inMeasuredRange ? solved : null;
-  const tReal = source && setup && activeRunner?.startFrame != null ? (source.frameTime(frame) - source.frameTime(activeRunner.startFrame)) / setup.slowMoFactor : null;
-  const ghostState = ghost && tReal !== null ? ghostStateAt(ghost, tReal) : null;
-  const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tReal, runnerDistanceAt(activeResult, setup, tReal)) : null;
-  const gapColor = gap ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null;
-  const gapText = gap ? `${formatGapDistance(gap.distanceM)} · ${formatGapTime(gap.timeS)}` : null;
+  /** Everything that depends on the moment shown. */
+  const momentAt = (f: number) => {
+    const inMeasuredRange = !!source && !!measured?.length && f >= measured[0] && f <= measured[measured.length - 1];
+    const tReal = source && setup && activeRunner?.startFrame != null ? (source.frameTime(f) - source.frameTime(activeRunner.startFrame)) / setup.slowMoFactor : null;
+    const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tReal, runnerDistanceAt(activeResult, setup, tReal)) : null;
+    return {
+      videoT: source ? source.frameTime(f) : 0,
+      inMeasuredRange,
+      camera: solved && inMeasuredRange ? solved : null,
+      tReal,
+      ghostState: ghost && tReal !== null ? ghostStateAt(ghost, tReal) : null,
+      gap,
+      gapColor: gap ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null,
+      gapText: gap ? `${formatGapDistance(gap.distanceM)} · ${formatGapTime(gap.timeS)}` : null,
+    };
+  };
+  const { inMeasuredRange, tReal, ghostState, gap, gapColor, gapText } = momentAt(frame);
 
   const ghostNotice = (() => {
     if (!draft) return null;
@@ -546,7 +555,7 @@ export default function App() {
     () => (source && merged && activeRunner?.startFrame != null && activeRunner.finishFrame != null && activeRunner.finishFrame > activeRunner.startFrame ? trackGaps(merged, activeRunner.startFrame, activeRunner.finishFrame, (n) => source.frameTime(n), slowMo) : []),
     [source, merged, activeRunner?.startFrame, activeRunner?.finishFrame, slowMo],
   );
-  const trackDraw = useMemo(() => {
+  const trackDrawAt = (frame: number) => {
     if (!source || !draft) return null;
     const tv = source.frameTime(frame);
     const boxes = draft.runners.flatMap((r, i) => {
@@ -563,7 +572,7 @@ export default function App() {
     // On panning clips screen positions from other frames belong to other camera views: show neighbours only.
     const near = draft.setup.cameraKind === 'pan' ? merged.filter((m) => Math.abs(m.t - tv) <= 0.25 * draft.setup.slowMoFactor) : merged;
     return { boxes, path: near.map((m) => ({ x: m.x, y: m.y, manual: m.manual })), current, editable: editing };
-  }, [source, draft, tracks, frame, active, merged, series, gaps, activeRunner, editing, squad]);
+  };
   const hasPointHere = !!activeRunner && (!!activeTrack?.points.some((p) => p.frame === frame && !(activeRunner.deletedFrames ?? []).includes(frame)) || (activeRunner.keyframes ?? []).some((k) => k.frame === frame));
   const onDeleteHere = () =>
     patchRunnerKeepSaved((r) => ({
@@ -575,8 +584,10 @@ export default function App() {
   const editingLines = tab === 'ghosts' || placing !== null || (tab === 'analyse' && !!pan && !activeTrack);
   // On a panning clip a tapped line is only right on its own frame; elsewhere the solved camera places it.
   const NOWHERE = { x: NaN, y: NaN };
-  const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null));
-  const overlay: StageOverlay = {
+  const overlayAt = (frame: number): StageOverlay => {
+    const { videoT, camera, tReal, ghostState, gap, gapColor, gapText } = momentAt(frame);
+    const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null));
+    return {
     geometry,
     paceLines:
       ghost && ghostState && ghostsOn && (geometry || camera)
@@ -609,10 +620,12 @@ export default function App() {
           )
         : [],
     placing,
-    track: trackDraw,
+    track: trackDrawAt(frame),
     seedMark: tab === 'analyse' && activeRunner?.seed && !activeTrack && !seeding && activeRunner.seed.frame === frame ? activeRunner.seed : null,
     seeding,
+    };
   };
+  const overlay = overlayAt(frame);
 
   const onPlace = (p: { x: number; y: number }) => {
     if (!draft || !source || !placing) return;
@@ -770,6 +783,7 @@ export default function App() {
               <VideoStage
                 source={source}
                 overlay={overlay}
+                overlayAt={overlayAt}
                 onLineDrag={onLineDrag}
                 onPlace={onPlace}
                 onSeed={onSeed}
