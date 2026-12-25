@@ -58,6 +58,14 @@ describe('runner results from marks (M2, no tracking)', () => {
     expect(runnerDistanceAt(r, setup, r.totalTimeS)).toBeCloseTo(60, 3);
     expect(runnerDistanceAt(r, setup, -0.2)).toBe(0);
   });
+
+  it('the live gap ends on the result also when the anchors do not quite fit one curve', () => {
+    const near = (d: number, off: number) => ({ distanceM: d, frame: scene.firstFrameAtOrAfter(A.startVideoS + timeAt(d)) + off });
+    const r = computeRunnerResult({ pts: scene.pts, frameTime, runner: { ...runnerA, anchors: [near(20, 2), near(40, -3)] }, setup, historyTaus: [] })!;
+    expect(r.method).toBe('model-from-anchors');
+    expect(Math.abs(modelD(r.model, 'blocks', r.totalTimeS) - 60)).toBeGreaterThan(0.03); // the model itself misses the line
+    expect(runnerDistanceAt(r, setup, r.totalTimeS)).toBeCloseTo(60, 6);
+  });
 });
 
 function timeAt(d: number): number {

@@ -19,6 +19,7 @@ interface Outcome {
   scene: SyntheticScene;
   tracking: TrackingData;
   run: MeasuredRun;
+  markedAt: (frame: number) => MeasuredRun | null;
 }
 
 async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDistances: number[]): Promise<Outcome> {
@@ -63,7 +64,7 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
     const far = scene.project(d, L + LANE_WIDTH_M / 2, 0, tv);
     return { role: d === 0 ? 'start' : d === distanceM ? 'finish' : 'mid', distanceM: d, near: { x: near.x, y: near.y }, far: { x: far.x, y: far.y }, frame };
   });
-  const run = measureRun({
+  const input: Parameters<typeof measureRun>[0] = {
     pts: scene.pts,
     frameTime: (n) => scene.pts[n],
     setup,
@@ -77,9 +78,10 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
     f,
     cx: width / 2,
     height,
-  });
+  };
+  const run = measureRun(input);
   if (!run) throw new Error('measureRun returned null');
-  return { scene, tracking, run };
+  return { scene, tracking, run, markedAt: (frame: number) => measureRun({ ...input, finishFrame: frame }) };
 }
 
 const truthSplit = (sc: SyntheticScene, d: number) => modelTimeAtDistance(sc.runners[0].model, 'blocks', d);
@@ -116,6 +118,13 @@ describe('M3 targets: panning 100 m @ 60 fps (lines at 0, 30, 60, 100 m)', () =>
 
   it('total time within 1 frame', () => {
     expect(Math.abs(out.run.totalTimeS - out.scene.runners[0].totalTimeS)).toBeLessThanOrEqual(1 / 60);
+  });
+
+  it('says so when the finish mark is on the wrong frame', () => {
+    const wrong = /At the marked finish frame the runner is about [\d.]+ m before the finish line/;
+    expect(out.run.warnings.join(' ')).not.toMatch(/marked finish frame/);
+    // One second early: about 10 m short of the line, with nobody seen crossing near the mark.
+    expect(out.markedAt(out.scene.runners[0].finishFrame - 60)?.warnings.join(' ')).toMatch(wrong);
   });
 
   it('10 m splits within 0.05 s', () => {

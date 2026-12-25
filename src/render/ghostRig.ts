@@ -2,7 +2,7 @@
 // All drawing takes a transform from video pixels to canvas CSS pixels.
 
 import type { CalibrationLine } from '../types';
-import type { LaneMark } from './groundGhost';
+import { smoothstep, softClamp, type EdgeArrow, type GhostPlacement, type LaneMark } from './groundGhost';
 import type { ProjectedLine } from '../state/lines';
 
 export interface ViewTransform {
@@ -26,9 +26,16 @@ export interface PaceLineDraw {
   gapColor: string | null;
   opacity: number;
   heightM: number;
+  /** Clock and speed are shown at the top of the stage and would cover the label: it stays below them. */
+  underHud?: boolean;
 }
 
 const POSTURE = 0.9;
+
+/** Where the readouts at the top end, CSS px (App.tsx: hud-clock, speed); on narrow screens (Tailwind's max-sm) the clock is one row. */
+const HUD_BOTTOM = 68;
+const HUD_BOTTOM_NARROW = 50;
+const NARROW = 640;
 
 function hexA(hex: string, a: number): string {
   const h = hex.replace('#', '');
@@ -38,13 +45,91 @@ function hexA(hex: string, a: number): string {
   return `rgba(${r},${g},${b},${a})`;
 }
 
-/** Pace line: glowing perspective-angled line across the lane, translucent vertical beam, floating pill. */
-export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, at: LaneMark, g: PaceLineDraw, post = false): { onScreen: boolean } {
+const LABEL_FONT = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
+const LABEL_H = 24;
+
+/** Small pictures of labels, by what they show. */
+const sprites = new Map<string, HTMLCanvasElement>();
+
+/**
+ * Draws a label with its top left corner at (x, y), at fractions of a pixel. Browsers put letters on whole pixels, so text
+ * written straight onto the overlay hops while the ghost beside it glides; a small picture of the text does not.
+ */
+function drawSprite(ctx: CanvasRenderingContext2D, key: string, w: number, h: number, x: number, y: number, paint: (c: CanvasRenderingContext2D) => void) {
+  if (typeof document === 'undefined') {
+    ctx.save();
+    ctx.translate(x, y);
+    paint(ctx);
+    ctx.restore();
+    return;
+  }
+  const PAD = 3;
+  // Twice the resolution of the screen: stays sharp between two pixels.
+  const res = 2 * Math.max(1, ctx.getTransform().a);
+  const id = `${res}|${key}`;
+  let c = sprites.get(id);
+  if (!c) {
+    c = document.createElement('canvas');
+    c.width = Math.ceil((w + 2 * PAD) * res);
+    c.height = Math.ceil((h + 2 * PAD) * res);
+    const q = c.getContext('2d')!;
+    q.scale(res, res);
+    q.translate(PAD, PAD);
+    paint(q);
+    if (sprites.size >= 64) sprites.delete(sprites.keys().next().value!);
+    sprites.set(id, c);
+  }
+  ctx.drawImage(c, x - PAD, y - PAD, c.width / res, c.height / res);
+}
+
+function pillWidth(ctx: CanvasRenderingContext2D, label: string, gap: string | null): number {
+  ctx.font = LABEL_FONT;
+  return ctx.measureText(gap ? `${label}  ${gap}` : label).width + 18;
+}
+
+function drawPill(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, g: PaceLineDraw, gap: string | null) {
+  const edge = g.gapColor ?? g.color;
+  drawSprite(ctx, `pill|${w}|${g.label}|${gap}|${edge}`, w, LABEL_H, x, y, (c) => {
+    c.font = LABEL_FONT;
+    c.fillStyle = 'rgba(8,10,15,0.82)';
+    roundRect(c, 0, 0, w, LABEL_H, 12);
+    c.fill();
+    c.strokeStyle = edge;
+    c.lineWidth = 1.5;
+    c.stroke();
+    c.textBaseline = 'middle';
+    c.fillStyle = '#F3F6FC';
+    c.fillText(g.label, 9, LABEL_H / 2 + 0.5);
+    if (gap) {
+      c.fillStyle = edge;
+      c.fillText(gap, 9 + c.measureText(`${g.label}  `).width, LABEL_H / 2 + 0.5);
+    }
+  });
+}
+
+/** The ghost through a moving camera: mark on the track, arrow at the edge, or one turning into the other. */
+export function drawGhost(ctx: CanvasRenderingContext2D, view: ViewTransform, p: GhostPlacement, g: PaceLineDraw) {
+  if (p.kind === 'none') return;
+  const leaving = p.kind === 'edge' ? 1 : p.leaving;
+  // Also just outside the picture: the ends of the line and its glow reach further than the lane.
+  if (p.at) drawPaceLine(ctx, view, p.at, g, true, 1 - leaving);
+  const arrow = p.kind === 'edge' ? p : p.edge;
+  if (arrow && leaving > 0) drawEdgeArrow(ctx, view, arrow, { ...g, opacity: g.opacity * leaving });
+}
+
+/**
+ * Pace line: glowing perspective-angled line across the lane, translucent vertical beam, floating pill.
+ * @param post  moving camera: a solid post as well; the caller says how visible the pill is (pillOpacity)
+ */
+export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, at: LaneMark, g: PaceLineDraw, post = false, pillOpacity = 1): { onScreen: boolean } {
   const n = toScreen(view, at.near);
   const f = toScreen(view, at.far);
   const b = toScreen(view, at.base);
   const W = ctx.canvas.clientWidth || ctx.canvas.width;
-  const onScreen = b.x > -20 && b.x < W + 20;
+  const H = ctx.canvas.clientHeight || ctx.canvas.height;
+  const M = 80; // reach of the glow and of the line's ends
+  const xs = [n.x, f.x, b.x];
+  const onScreen = Math.max(...xs) > -M && Math.min(...xs) < W + M && Math.max(n.y, f.y, b.y) > -M && b.y - 1.15 * g.heightM * at.pxPerM * view.k < H + M;
   if (!onScreen || g.opacity <= 0) return { onScreen };
   const beamH = Math.max(24, g.heightM * POSTURE * at.pxPerM * view.k);
   ctx.save();
@@ -96,33 +181,20 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   ctx.lineTo(f2.x, f2.y);
   ctx.stroke();
 
-  // Pill
-  const text = g.gapText ? `${g.label}  ${g.gapText}` : g.label;
-  ctx.font = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
-  const tw = ctx.measureText(text).width;
-  const pw = tw + 18;
-  const ph = 24;
-  const px = Math.min(Math.max(4, b.x - pw / 2), W - pw - 4);
-  const py = Math.max(4, b.y - beamH * 1.15 - ph - 6);
-  ctx.fillStyle = 'rgba(8,10,15,0.82)';
-  roundRect(ctx, px, py, pw, ph, 12);
-  ctx.fill();
-  ctx.strokeStyle = g.gapColor ?? g.color;
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  ctx.fillStyle = '#F3F6FC';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(g.label, px + 9, py + ph / 2 + 0.5);
-  if (g.gapText) {
-    ctx.fillStyle = g.gapColor ?? g.color;
-    ctx.fillText(g.gapText, px + 9 + ctx.measureText(`${g.label}  `).width, py + ph / 2 + 0.5);
+  // Pill: kept inside the picture, and faded out as its ghost leaves it.
+  const alpha = g.opacity * (post ? pillOpacity : smoothstep(-20, 0, Math.min(b.x, W - b.x)));
+  if (alpha > 0) {
+    const pw = pillWidth(ctx, g.label, g.gapText);
+    const top = !g.underHud ? 4 : W < NARROW ? HUD_BOTTOM_NARROW : HUD_BOTTOM;
+    ctx.globalAlpha = alpha;
+    drawPill(ctx, softClamp(b.x - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20), pw, g, g.gapText);
   }
   ctx.restore();
   return { onScreen };
 }
 
 /** The ghost is out of shot: an arrow at the edge pointing to it, with the gap. */
-export function drawEdgeArrow(ctx: CanvasRenderingContext2D, view: ViewTransform, edge: { x: number; y: number; angle: number }, g: PaceLineDraw) {
+export function drawEdgeArrow(ctx: CanvasRenderingContext2D, view: ViewTransform, edge: EdgeArrow, g: PaceLineDraw) {
   if (g.opacity <= 0) return;
   const p = toScreen(view, edge);
   const W = ctx.canvas.clientWidth || ctx.canvas.width;
@@ -144,23 +216,12 @@ export function drawEdgeArrow(ctx: CanvasRenderingContext2D, view: ViewTransform
   ctx.restore();
   ctx.save();
   ctx.globalAlpha = g.opacity;
-  ctx.font = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
-  ctx.textBaseline = 'middle';
-  const gap = g.edgeText ? `  ${g.edgeText}` : '';
-  const w = ctx.measureText(g.label + gap).width + 18;
-  const px = Math.min(Math.max(4, p.x + (Math.cos(edge.angle) >= 0 ? -w - 16 : 16)), W - w - 4);
-  ctx.fillStyle = 'rgba(8,10,15,0.82)';
-  roundRect(ctx, px, p.y - 12, w, 24, 12);
-  ctx.fill();
-  ctx.strokeStyle = g.gapColor ?? g.color;
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  ctx.fillStyle = '#F3F6FC';
-  ctx.fillText(g.label, px + 9, p.y + 0.5);
-  if (gap) {
-    ctx.fillStyle = g.gapColor ?? g.color;
-    ctx.fillText(gap, px + 9 + ctx.measureText(g.label).width, p.y + 0.5);
-  }
+  // The pill sits behind the arrow: beside it, or above/below it while the arrow points nearly straight down or up.
+  const w = pillWidth(ctx, g.label, g.edgeText ?? null);
+  const side = 2 * smoothstep(-0.5, 0.5, Math.cos(edge.angle)) - 1;
+  const x = p.x - w / 2 - side * (w / 2 + 16);
+  const y = p.y - LABEL_H / 2 - Math.sign(Math.sin(edge.angle)) * (1 - side * side) * (LABEL_H / 2 + 16);
+  drawPill(ctx, softClamp(x, 4, W - w - 4, 20), y, w, g, g.edgeText ?? null);
   ctx.restore();
 }
 
@@ -311,36 +372,44 @@ export function drawLoupe(ctx: CanvasRenderingContext2D, source: CanvasImageSour
 // ---------------- Tracking overlay (M3) ----------------
 
 export interface TrackDraw {
-  boxes: { box: { x: number; y: number; w: number; h: number }; color: string; label?: string }[];
-  /** Torso keyframes of the active runner, in video pixels. */
-  path: { x: number; y: number; manual: boolean }[];
+  /** opacity: 1 where the runner was seen, fading out into gaps. */
+  boxes: { box: { x: number; y: number; w: number; h: number }; color: string; label?: string; opacity: number }[];
+  /** Torso keyframes of the active runner, in video pixels of the frame shown. */
+  path: { x: number; y: number; manual: boolean; opacity: number }[];
   /** Torso point at the current frame (interpolated), if inside the tracked range. */
-  current: { x: number; y: number; manual: boolean; /** Not seen around this moment: filled in between. */ guessed?: boolean } | null;
+  current: { x: number; y: number; manual: boolean; /** 1: seen around this moment. 0: filled in between. */ seen: number; opacity: number } | null;
   editable: boolean;
 }
+
+const TAG_FONT = '600 11px system-ui, sans-serif';
 
 export function drawTracking(ctx: CanvasRenderingContext2D, v: ViewTransform, t: TrackDraw): void {
   ctx.save();
   for (const b of t.boxes) {
+    if (b.opacity <= 0) continue;
     const p0 = toScreen(v, { x: b.box.x, y: b.box.y });
     const p1 = toScreen(v, { x: b.box.x + b.box.w, y: b.box.y + b.box.h });
     ctx.strokeStyle = b.color;
-    ctx.globalAlpha = 0.9;
+    ctx.globalAlpha = 0.9 * b.opacity;
     ctx.lineWidth = 1.5;
     ctx.setLineDash([5, 4]);
     ctx.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
     ctx.setLineDash([]);
     if (b.label) {
-      ctx.font = '600 11px system-ui, sans-serif';
-      const w = ctx.measureText(b.label).width + 10;
-      ctx.fillStyle = 'rgba(0,0,0,0.7)';
-      ctx.fillRect(p0.x, p0.y - 18, w, 16);
-      ctx.fillStyle = b.color;
-      ctx.fillText(b.label, p0.x + 5, p0.y - 6);
+      const { label, color } = b;
+      ctx.font = TAG_FONT;
+      const w = ctx.measureText(label).width + 10;
+      drawSprite(ctx, `tag|${label}|${color}`, w, 16, p0.x, p0.y - 18, (c) => {
+        c.font = TAG_FONT;
+        c.fillStyle = 'rgba(0,0,0,0.7)';
+        c.fillRect(0, 0, w, 16);
+        c.fillStyle = color;
+        c.fillText(label, 5, 12);
+      });
     }
   }
-  ctx.globalAlpha = t.editable ? 0.95 : 0.55;
   for (const p of t.path) {
+    ctx.globalAlpha = (t.editable ? 0.95 : 0.55) * p.opacity;
     const s = toScreen(v, p);
     if (p.manual) {
       ctx.fillStyle = '#FFB800';
@@ -354,25 +423,36 @@ export function drawTracking(ctx: CanvasRenderingContext2D, v: ViewTransform, t:
   }
   if (t.current) {
     const s = toScreen(v, t.current);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = t.current.manual ? '#FFB800' : t.current.guessed ? '#8B95A9' : '#F3F6FC';
-    ctx.lineWidth = 2;
-    if (t.current.guessed) {
-      ctx.font = '600 11px system-ui, sans-serif';
-      ctx.fillStyle = '#FFB800';
-      outlined(ctx, 'not seen here · est.', s.x + 16, s.y - 8);
+    const r = t.editable ? 9 : 6;
+    const cross = (color: string, opacity: number) => {
+      if (opacity <= 0) return;
+      ctx.globalAlpha = opacity;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(s.x - 14, s.y);
+      ctx.lineTo(s.x + 14, s.y);
+      ctx.moveTo(s.x, s.y - 14);
+      ctx.lineTo(s.x, s.y + 14);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    };
+    const { manual, opacity } = t.current;
+    const seen = manual ? 1 : t.current.seen;
+    cross(manual ? '#FFB800' : '#F3F6FC', opacity * seen);
+    if (seen < 1) {
       ctx.setLineDash([3, 3]);
+      cross('#8B95A9', opacity * (1 - seen));
+      ctx.setLineDash([]);
+      drawSprite(ctx, 'not-seen', 130, 18, s.x + 16, s.y - 20, (c) => {
+        c.font = TAG_FONT;
+        c.fillStyle = '#FFB800';
+        outlined(c, 'not seen here · est.', 0, 12);
+      });
     }
-    ctx.beginPath();
-    ctx.arc(s.x, s.y, t.editable ? 9 : 6, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(s.x - 14, s.y);
-    ctx.lineTo(s.x + 14, s.y);
-    ctx.moveTo(s.x, s.y - 14);
-    ctx.lineTo(s.x, s.y + 14);
-    ctx.lineWidth = 1;
-    ctx.stroke();
   }
   ctx.restore();
 }

@@ -1,7 +1,8 @@
 // Deterministic demo frame renderer. Takes any Canvas 2D context (browser canvas, or @napi-rs/canvas in
 // tests), so the pan estimator is tested on the same real pixels the demo shows.
 
-import { LANE_WIDTH_M, type SyntheticScene } from './syntheticScene';
+import { CROWD, CrowdPainter, STAND_COLOR, crowdTone, hash2, standW } from './syntheticCrowd';
+import { LANE_WIDTH_M, type ProjectedPoint, type SyntheticScene } from './syntheticScene';
 
 const BONES: [string, string][] = [
   ['hip', 'shoulder'],
@@ -18,18 +19,70 @@ const BONES: [string, string][] = [
   ['elbowR', 'handR'],
 ];
 
-function hash2(i: number, j: number): number {
-  let h = (i * 374761393 + j * 668265263) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+type Ctx = CanvasRenderingContext2D;
+type Pt = { x: number; y: number };
+type CrowdFill = (tv: number, sa: number, sb: number) => void;
+
+const timeOf = (sc: SyntheticScene, frame: number) => sc.pts[Math.max(0, Math.min(sc.pts.length - 1, frame))];
+
+/** The reference picture: every block of the scene drawn as its own path. Tests and demo tracking measure this one. */
+export function renderSyntheticFrame(ctx: Ctx, sc: SyntheticScene, frame: number): void {
+  const tv = timeOf(sc, frame);
+  drawBackground(ctx, sc, tv);
+  drawRunners(ctx, sc, tv);
 }
 
-export function renderSyntheticFrame(ctx: CanvasRenderingContext2D, sc: SyntheticScene, frame: number): void {
+/**
+ * The same picture, fast enough to play. A still camera's background is painted once and copied; for a panning camera the
+ * crowd is drawn by CrowdPainter (edges of the blocks differ slightly, see tests/engine/syntheticPlayback.test.ts).
+ * What a frame looks like never depends on the frames painted before it.
+ */
+export class SyntheticPainter {
+  private readonly still: Ctx | null = null;
+  private readonly crowd: CrowdPainter | null = null;
+
+  /** @param newLayer  makes an empty canvas of the scene's size (kept for the life of the painter) */
+  constructor(
+    private readonly sc: SyntheticScene,
+    newLayer: () => Ctx,
+  ) {
+    if (sc.cameraStill) {
+      this.still = newLayer();
+      drawBackground(this.still, sc, 0);
+    } else this.crowd = new CrowdPainter(sc, newLayer());
+  }
+
+  /** `ctx` must be untransformed and of the scene's size. */
+  paint(ctx: Ctx, frame: number): void {
+    const { sc, still, crowd } = this;
+    const tv = timeOf(sc, frame);
+    if (still) ctx.drawImage(still.canvas, 0, 0);
+    else drawBackground(ctx, sc, tv, (t, sa, sb) => crowd!.paint(ctx, t, sa, sb));
+    drawRunners(ctx, sc, tv);
+  }
+}
+
+function drawBackground(ctx: Ctx, sc: SyntheticScene, tv: number, crowd?: CrowdFill): void {
   const c = sc.cfg;
-  const tv = sc.pts[Math.max(0, Math.min(sc.pts.length - 1, frame))];
   const W = c.width;
   const H = c.height;
-  const P = (s: number, w: number, z: number) => sc.project(s, w, z, tv);
+  const P = sc.projector(tv);
+  /** Nothing of it can reach the picture (a few pixels allowed for smoothed edges and line width). */
+  const outside = (a: Pt, b: Pt, c: Pt, d: Pt) =>
+    (a.x < -8 && b.x < -8 && c.x < -8 && d.x < -8) ||
+    (a.x > W + 8 && b.x > W + 8 && c.x > W + 8 && d.x > W + 8) ||
+    (a.y < -8 && b.y < -8 && c.y < -8 && d.y < -8) ||
+    (a.y > H + 8 && b.y > H + 8 && c.y > H + 8 && d.y > H + 8);
+  /** Add a four-sided patch to the current path, unless it is behind the camera or outside. */
+  const patch = (a: ProjectedPoint, b: ProjectedPoint, c: ProjectedPoint, d: ProjectedPoint): boolean => {
+    if (a.z < 0.3 || b.z < 0.3 || c.z < 0.3 || d.z < 0.3 || outside(a, b, c, d)) return false;
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineTo(c.x, c.y);
+    ctx.lineTo(d.x, d.y);
+    ctx.closePath();
+    return true;
+  };
 
   // Visible along-track range at the lane, with margin.
   const { theta } = sc.headingAt(tv);
@@ -54,36 +107,26 @@ export function renderSyntheticFrame(ctx: CanvasRenderingContext2D, sc: Syntheti
     ctx.beginPath();
     for (let a = s1; a < s2; a += 4) {
       const b = Math.min(s2, a + 4.05);
-      const pts = [P(a, w1, 0), P(b, w1, 0), P(b, w2, 0), P(a, w2, 0)];
-      if (pts.some((p) => p.z < 0.3)) continue;
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.closePath();
+      patch(P(a, w1, 0), P(b, w1, 0), P(b, w2, 0), P(a, w2, 0));
     }
     ctx.fill();
   };
   const vquad = (s1: number, s2: number, w: number, z1: number, z2: number, fill: string) => {
-    const pts = [P(s1, w, z1), P(s2, w, z1), P(s2, w, z2), P(s1, w, z2)];
-    if (pts.some((p) => p.z < 0.3)) return;
     ctx.beginPath();
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
-    ctx.closePath();
+    if (!patch(P(s1, w, z1), P(s2, w, z1), P(s2, w, z2), P(s1, w, z2))) return;
     ctx.fillStyle = fill;
     ctx.fill();
   };
 
   // Grandstand (far), with deterministic crowd texture.
-  const wStand = c.L + 42;
+  const wStand = standW(sc);
   const [sa, sb] = range(wStand);
-  vquad(sa - 5, sb + 5, wStand, 0, 14, '#5b6170');
-  const col = 0.7;
-  const rowH = 0.9;
-  for (let i = Math.floor(sa / col); i <= Math.ceil(sb / col); i++) {
-    for (let r = 0; r < 14; r++) {
-      const hsh = hash2(i, r);
-      const tone = hsh < 0.18 ? '#c94b4b' : hsh < 0.33 ? '#e7d36b' : hsh < 0.5 ? '#3d6fb6' : hsh < 0.62 ? '#f0f0f0' : hsh < 0.8 ? '#2b2f38' : '#8a7a68';
-      vquad(i * col, i * col + col * 0.75, wStand, 1 + r * rowH, 1 + r * rowH + rowH * 0.7, tone);
+  vquad(sa - 5, sb + 5, wStand, 0, 14, STAND_COLOR);
+  if (crowd) crowd(tv, sa, sb);
+  else {
+    const { colM, blockW, z0, rowM, blockH } = CROWD;
+    for (let i = Math.floor(sa / colM); i <= Math.ceil(sb / colM); i++) {
+      for (let r = 0; r < CROWD.rows; r++) vquad(i * colM, i * colM + colM * blockW, wStand, z0 + r * rowM, z0 + r * rowM + rowM * blockH, crowdTone(i, r));
     }
   }
   // Roof band and floodlight pylons.
@@ -115,6 +158,7 @@ export function renderSyntheticFrame(ctx: CanvasRenderingContext2D, sc: Syntheti
   const line = (s1: number, w1: number, s2: number, w2: number, width: number, color: string) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
+    ctx.lineCap = 'round'; // the runners leave it like this: set here too, or the first frame painted looks different
     ctx.beginPath();
     const n = Math.max(1, Math.ceil(Math.abs(s2 - s1) / 4));
     for (let i = 0; i < n; i++) {
@@ -122,7 +166,7 @@ export function renderSyntheticFrame(ctx: CanvasRenderingContext2D, sc: Syntheti
       const u1 = (i + 1) / n;
       const a = P(s1 + (s2 - s1) * u0, w1 + (w2 - w1) * u0, 0);
       const b = P(s1 + (s2 - s1) * u1, w1 + (w2 - w1) * u1, 0);
-      if (a.z < 0.3 || b.z < 0.3) continue;
+      if (a.z < 0.3 || b.z < 0.3 || outside(a, b, a, b)) continue;
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
     }
@@ -150,8 +194,14 @@ export function renderSyntheticFrame(ctx: CanvasRenderingContext2D, sc: Syntheti
     ctx.font = `bold ${Math.round(sz * 0.6)}px system-ui, sans-serif`;
     ctx.fillText(String(d), p.x, p.y + sz * 0.22);
   }
+}
 
-  // Runners (far lane first).
+function drawRunners(ctx: Ctx, sc: SyntheticScene, tv: number): void {
+  const c = sc.cfg;
+  const W = c.width;
+  const P = sc.projector(tv);
+  ctx.textAlign = 'center';
+  // Far lane first.
   const specs = [...c.runners].sort((a, b) => b.laneOffsetM - a.laneOffsetM);
   for (const spec of specs) {
     const pose = sc.pose(spec, tv);

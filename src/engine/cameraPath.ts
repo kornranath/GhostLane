@@ -53,6 +53,11 @@ export interface PairMatches {
   from: number;
   to: number;
   matches: PointMatch[];
+  /** The same motion measured again from many patches with their own precision (refineMatches). Used for the last
+   *  stage of the solve; `matches` find the way there. */
+  fine?: PointMatch[];
+  /** What was first tracked, where that is not `matches`: the solve does not use it, but is judged by it. */
+  tracked?: PointMatch[];
 }
 
 export interface CameraPose {
@@ -159,12 +164,17 @@ const TRIAL_ITERATIONS = 10;
 
 const TRIAL_BLUR = 4;
 
-/** One pair's matches relative to the image centre: x1, y1, r1², x2, y2, r2² per point. */
+/** Patches per pair used in the last stage. */
+const FINE_POINTS = 400;
+
+/** One pair's matches relative to the image centre: x1, y1, r1², x2, y2, r2² and the square root of the inverse
+ *  covariance (u00, u01, u11; residual (rx, ry) → (u00·rx, u01·rx + u11·ry)) per point. */
 interface PairData {
   from: number;
   to: number;
   p: Float64Array;
 }
+const STRIDE = 9;
 
 interface State {
   poses: CameraPose[];
@@ -182,24 +192,37 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
   // Solved coarse to fine: first with a forgiving error scale and a perfect lens, so that a bad start is not
   // frozen in by rejecting the good matches, then exactly.
   let free = false;
-  let S2 = (TRIAL_BLUR * SIGMA_PX) ** 2;
+  let S2 = TRIAL_BLUR ** 2;
 
-  const pairs: PairData[] = [];
-  const consecutive = new Map<number, PairData>();
-  let span = 2;
-  for (const q of input.pairs) {
-    if (!q.matches.length || q.to <= q.from || q.from < 0 || q.to >= n) continue;
-    const m = thin(q.matches, maxP);
-    const p = new Float64Array(6 * m.length);
+  let pairs: PairData[] = [];
+  const finePairs: PairData[] = [];
+  const judges: PairData[] = [];
+  const pack = (q: PairMatches, m: readonly PointMatch[]): PairData => {
+    const p = new Float64Array(STRIDE * m.length);
     m.forEach((v, i) => {
       const a = v.x1 - cx;
       const b = v.y1 - cy;
       const c = v.x2 - cx;
       const d = v.y2 - cy;
-      p.set([a, b, (a * a + b * b) / half2, c, d, (c * c + d * d) / half2], 6 * i);
+      let u = [1 / SIGMA_PX, 0, 1 / SIGMA_PX];
+      if (v.info) {
+        // |(u00·rx, u01·rx + u11·ry)|² = xx·rx² + 2·xy·rx·ry + yy·ry².
+        const [xx, xy, yy] = v.info;
+        const u11 = Math.sqrt(Math.max(1e-9, yy));
+        u = [Math.sqrt(Math.max(0, xx - (xy / u11) ** 2)), xy / u11, u11];
+      }
+      p.set([a, b, (a * a + b * b) / half2, c, d, (c * c + d * d) / half2, u[0], u[1], u[2]], STRIDE * i);
     });
-    const data = { from: q.from, to: q.to, p };
+    return { from: q.from, to: q.to, p };
+  };
+  const consecutive = new Map<number, PairData>();
+  let span = 2;
+  for (const q of input.pairs) {
+    if (!q.matches.length || q.to <= q.from || q.from < 0 || q.to >= n) continue;
+    const data = pack(q, thin(q.matches, maxP));
     pairs.push(data);
+    finePairs.push(q.fine?.length ? pack(q, thin(q.fine, FINE_POINTS)) : data);
+    judges.push(q.tracked && q.tracked !== q.matches ? pack(q, thin(q.tracked, maxP)) : data);
     if (q.to === q.from + 1) consecutive.set(q.from, data);
     span = Math.max(span, q.to - q.from);
   }
@@ -216,10 +239,10 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
       const m = consecutive.get(i)?.p;
       if (m) {
         const z = f / poses[i].f;
-        const c = m.length / 6;
+        const c = m.length / STRIDE;
         let dx = 0;
         let dy = 0;
-        for (let k = 0; k < m.length; k += 6) {
+        for (let k = 0; k < m.length; k += STRIDE) {
           dx += m[k + 3] - z * m[k];
           dy += m[k + 4] - z * m[k + 1];
         }
@@ -238,7 +261,7 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
       const R = mul(ps[to].R, transpose(ps[from].R));
       const fi = ps[from].f;
       const fj = ps[to].f;
-      for (let k = 0; k < p.length; k += 6) {
+      for (let k = 0; k < p.length; k += STRIDE) {
         const s1 = (1 + k1 * p[k + 2]) / fi;
         const vx = p[k] * s1;
         const vy = p[k + 1] * s1;
@@ -250,7 +273,9 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
         const s2 = 1 + k1 * p[k + 5];
         const rx = (fj * (R[0] * vx + R[1] * vy + R[2])) / qz - p[k + 3] * s2;
         const ry = (fj * (R[3] * vx + R[4] * vy + R[5])) / qz - p[k + 4] * s2;
-        c += Math.log(1 + (rx * rx + ry * ry) / (S2 * s2 * s2));
+        const ex = p[k + 6] * rx;
+        const ey = p[k + 7] * rx + p[k + 8] * ry;
+        c += Math.log(1 + (ex * ex + ey * ey) / (S2 * s2 * s2));
       }
     }
     for (let i = 1; i < n; i++) c += (Math.log(ps[i].f / ps[i - 1].f) / zoomSigma) ** 2;
@@ -284,7 +309,7 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
       const fj = ps[to].f;
       H.fill(0);
       G.fill(0);
-      for (let k = 0; k < p.length; k += 6) {
+      for (let k = 0; k < p.length; k += STRIDE) {
         const s1 = (1 + k1 * p[k + 2]) / fi;
         const vx = p[k] * s1;
         const vy = p[k + 1] * s1;
@@ -293,8 +318,11 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
         const x = (R[0] * vx + R[1] * vy + R[2]) / qz;
         const y = (R[3] * vx + R[4] * vy + R[5]) / qz;
         const s2 = 1 + k1 * p[k + 5];
-        const rx = fj * x - p[k + 3] * s2;
-        const ry = fj * y - p[k + 4] * s2;
+        const u0 = p[k + 6];
+        const u1 = p[k + 7];
+        const u2 = p[k + 8];
+        const rx = u0 * (fj * x - p[k + 3] * s2);
+        const ry = u1 * (fj * x - p[k + 3] * s2) + u2 * (fj * y - p[k + 4] * s2);
         const wt = 1 / (S2 * s2 * s2 + rx * rx + ry * ry); // Cauchy
         // Turning the later camera (4–6); the earlier one (0–2) is the same turn seen through R, reversed.
         J[4] = -fj * x * y;
@@ -317,6 +345,10 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
         const ez = R[6] * p[k] * e + R[7] * p[k + 1] * e;
         J[8] = zf * (R[0] * p[k] * e + R[1] * p[k + 1] * e - x * ez) - p[k + 3] * p[k + 5];
         J[17] = zf * (R[3] * p[k] * e + R[4] * p[k + 1] * e - y * ez) - p[k + 4] * p[k + 5];
+        for (let a = 0; a < 9; a++) {
+          J[9 + a] = u1 * J[a] + u2 * J[9 + a];
+          J[a] *= u0;
+        }
         for (let a = 0; a < 9; a++) {
           const ax = wt * J[a];
           const ay = wt * J[9 + a];
@@ -448,7 +480,7 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
     const same = kept.some((k) => Math.abs(Math.log(k.state.poses[n >> 1].f / r.state.poses[n >> 1].f)) < 0.01 && r.cost < 1.0001 * k.cost);
     if (r.cost <= 1.15 * lead + 1 && !same) kept.push(r);
   }
-  S2 = SIGMA_PX ** 2;
+  S2 = 1;
   for (const stage of input.distortion ? [false, true] : [false]) {
     free = stage;
     for (const r of kept) {
@@ -459,6 +491,13 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
     }
   }
   const best = kept.reduce((a, b) => (b.cost < a.cost ? b : a));
+  if (input.pairs.some((q) => q.fine?.length)) {
+    pairs = finePairs;
+    best.cost = costOf(best.state);
+    best.done = false;
+    best.lambda = 1e-4;
+    iterate(best, 50);
+  }
   const { poses, k1 } = best.state;
 
   // Uncertainty of the focal length at the middle keyframe. The formal covariance assumes independent pixel
@@ -482,9 +521,9 @@ export function solveCameraPath(input: CameraPathInput): CameraPathResult {
   }
 
   const res: number[] = [];
-  for (const { from, to, p } of pairs) {
+  for (const { from, to, p } of judges) {
     const R = mul(poses[to].R, transpose(poses[from].R));
-    for (let k = 0; k < p.length; k += 6) {
+    for (let k = 0; k < p.length; k += STRIDE) {
       const s1 = (1 + k1 * p[k + 2]) / poses[from].f;
       const q = apply(R, [p[k] * s1, p[k + 1] * s1, 1]);
       const s2 = 1 + k1 * p[k + 5];

@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { distort, expSO3, logSO3, mul, transpose, apply, type Mat3, type Vec3 } from '../../src/engine/cameraPath';
 import { gaussian, mulberry32 } from '../../src/engine/numeric';
-import { frameToTime, isStub, poseAt, solveTrackCamera, type TrackCameraPoint, type TrackCameraResult } from '../../src/engine/trackCamera';
+import { frameToTime, laneCost, isStub, poseAt, solveTrackCamera, type TrackCameraPoint, type TrackCameraResult } from '../../src/engine/trackCamera';
 import type { PoseSample } from '../../src/engine/trackingPipeline';
 import type { CalibrationLine } from '../../src/types';
 
@@ -143,6 +143,130 @@ describe('solveTrackCamera', { timeout: 60_000 }, () => {
     expect(Math.abs(r.L / 30 - 1)).toBeLessThan(0.05);
     expect(Math.abs(r.cameraHeightM / 12 - 1)).toBeLessThan(0.05);
     expect(r.lineRmsPx).toBeLessThan(1);
+  });
+
+  it('keeps the runner in the lane when blurred boxes end at the shins', () => {
+    // Two boxes in three stop 0.25 m above the ground. Believed, they moved the ghost most of a lane away from the camera.
+    for (const seed of [1, 2, 3]) {
+      const c = makeCase({ ...base, seed });
+      const points = c.points.map((p, i) => (i % 3 ? { ...p, footY: p.footY! - (0.25 / HEIGHT_M) * p.h! } : p));
+      const r = solveTrackCamera({ poses: c.poses, width: W, height: H, lines: c.lines, points, athleteHeightM: HEIGHT_M, startM: 0, finishM: 100 })!;
+      const off = [3, 5, 7, 9].map((t) => {
+        const foot = c.project(dist(t), 0, 0, t);
+        return Math.abs(r.camera.groundAt(foot.x, foot.y, t)!.y);
+      });
+      expect(Math.max(...off), `seed ${seed}: ${off.map((v) => v.toFixed(2)).join(' ')}`).toBeLessThan(0.4);
+    }
+  });
+
+  it('is not misled by a box in ten that reaches below the feet', () => {
+    // It swallowed a neighbour nearer the camera. One such reading must not speak for everybody around it.
+    for (const seed of [1, 2, 3]) {
+      const c = makeCase({ ...base, seed });
+      const r = solve({ ...c, points: c.points.map((p, i) => (i % 10 === 4 ? { ...p, footY: p.footY! + 0.3 * p.h! } : p)) })!;
+      for (const t of [3, 5, 7, 9]) {
+        const foot = c.project(dist(t), 0, 0, t);
+        expect(Math.abs(r.camera.groundAt(foot.x, foot.y, t)!.y), `${t} s, seed ${seed}`).toBeLessThan(0.25);
+      }
+    }
+  });
+
+  describe('with painted lanes in the picture', () => {
+    /** Points on lane lines as laneLines.ts reports them, the runner in lane 4 of 8 (lane 1 is the farthest), plus clutter. */
+    const paint = (c: ReturnType<typeof makeCase>, laneM: number, lane = 4) => {
+      const rnd = mulberry32(9);
+      const out: { t: number; points: { x: number; y: number; a: number }[] }[] = [];
+      for (let t = 0; t <= c.T; t += 0.3) {
+        const points: { x: number; y: number; a: number }[] = [];
+        for (let border = 0; border <= 8; border++) {
+          for (let s = 1; s < 100; s += 2.5) {
+            const y = (lane - border - 0.5) * laneM;
+            const p = c.project(s, y, 0, t);
+            const q = c.project(s + 0.2, y, 0, t);
+            if (p.x < 5 || p.x > W - 5 || p.y < 5 || p.y > H - 5) continue;
+            points.push({ x: p.x + 0.4 * gaussian(rnd), y: p.y + 0.4 * gaussian(rnd), a: Math.atan((q.y - p.y) / (q.x - p.x)) + 0.02 * gaussian(rnd) });
+          }
+        }
+        for (let i = 0; i < 60; i++) points.push({ x: W * rnd(), y: H * rnd(), a: Math.PI * (rnd() - 0.5) });
+        out.push({ t, points });
+      }
+      return out;
+    };
+    /** A runner whose body misleads: torso, head and boxes `up` metres higher (or lower) than his height says. */
+    const lifted = (c: ReturnType<typeof makeCase>, up: number) =>
+      c.points.map((p) => {
+        const d = (up / HEIGHT_M) * p.h!;
+        return { ...p, torso: { x: p.torso.x, y: p.torso.y - d }, footY: p.footY! - d, boxTop: p.boxTop! - d };
+      });
+    /** Sideways error of the ground under the runner, worst along the race. */
+    const aside = (c: ReturnType<typeof makeCase>, r: TrackCameraResult) =>
+      Math.max(...[2, 3, 5, 7, 9].map((t) => {
+        const p = c.project(dist(t), 0, 0, t);
+        return Math.abs(r.camera.groundAt(p.x, p.y, t)!.y);
+      }));
+    const go = (c: ReturnType<typeof makeCase>, more: Partial<Parameters<typeof solveTrackCamera>[0]>, lines = c.lines) =>
+      solveTrackCamera({ poses: c.poses, width: W, height: H, lines, points: c.points, athleteHeightM: HEIGHT_M, startM: 0, finishM: 100, ...more })!;
+
+    for (const dir of [1, -1] as const) {
+      for (const laneM of [1.22, 1.067]) {
+        it(`puts the ground under the runner whatever his boxes say (${laneM} m lanes, ${dir === 1 ? 'left to right' : 'right to left'})`, () => {
+          for (const up of [0.13, -0.13]) {
+            const c = makeCase({ ...base, dir });
+            const points = lifted(c, up);
+            expect(aside(c, go(c, { points }))).toBeGreaterThan(0.3);
+            const r = go(c, { points, stripes: paint(c, laneM) });
+            expect(r.laneWidthM).toBe(laneM);
+            expect(aside(c, r)).toBeLessThan(0.15);
+            // The lines also fix the scale, which two tapped lines leave open.
+            for (const { err, sigma, d } of errors(c, r)) expect(Math.abs(err), `${d} m`).toBeLessThan(2.5 * sigma + 0.1);
+          }
+        });
+      }
+    }
+
+    it('works when the coach tapped each line only once', () => {
+      const c = makeCase(base);
+      const stubs = c.lines.map((l) => {
+        const p = c.project(l.distanceM, 0, 0, frameToTime(c.poses, l.frame));
+        return { ...l, near: p, far: { x: p.x, y: p.y - 40 } };
+      });
+      const r = go(c, { points: lifted(c, 0.1), stripes: paint(c, 1.22) }, stubs);
+      expect(r.laneWidthM).toBe(1.22);
+      expect(aside(c, r)).toBeLessThan(0.2);
+    });
+
+    it('changes nothing when no lanes are to be seen', () => {
+      const c = makeCase(base);
+      const clutter = paint(c, 1.22).map((q) => ({ ...q, points: q.points.slice(-60) }));
+      const r = go(c, { stripes: clutter });
+      expect(r.laneWidthM).toBeNull();
+      expect(r.L).toBeCloseTo(go(c, {}).L, 6);
+    });
+
+    it('the others tell which lane is his when his own body points to the next one', () => {
+      // 25 cm more than his height says: half a lane and more. Alone he would be placed a lane further from the camera.
+      const c = makeCase(base);
+      const points = lifted(c, 0.25);
+      const others = [-4, -3, -2, -1, 1, 2, 3].map((lane) =>
+        c.points.filter((p) => p.tRel > 1.5).map((p) => ({ t: p.t, ...c.project(dist(p.t) - 1, 1.22 * lane, 0.65 * 1.76 + 0.04 * Math.sin(5 * lane), p.t) })),
+      );
+      const r = go(c, { points, others, stripes: paint(c, 1.22, 4) });
+      expect(r.laneWidthM).toBe(1.22);
+      expect(aside(c, r)).toBeLessThan(0.15);
+    });
+  });
+
+  it('counts everybody who does not fit the lanes, not only one', () => {
+    // Real clip: with the ground a lane off nobody fitted, yet that cost no more than one misfit, and won.
+    const [L, h, w, z] = [40, 15, 1.22, 1.14];
+    const steep = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => (h - z) / (L + k * w));
+    const right = laneCost(steep, L, h - z, z, w, 7);
+    expect(right).toBeLessThan(1);
+    // The same people with the ground 0.25 m higher or lower: each of the seven is misplaced.
+    for (const up of [0.25, -0.25]) expect(laneCost(steep, L, h - z, z + up, w, 7)).toBeGreaterThan(24); // one misfit costs 16
+    // Somebody between two lanes costs his own share only.
+    const stray = [...steep.slice(0, 7), (h - z) / (L + 9.5 * w)];
+    expect(laneCost(stray, L, h - z, z, w, 7)).toBeLessThan(17);
   });
 
   it('projects and reads back ground points', () => {

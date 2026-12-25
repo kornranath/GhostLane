@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { apply, expSO3, type Mat3 } from '../../src/engine/cameraPath';
-import { applySimilarity, bootstrapMotion, buildPyramid, estimateEgoMotion, findCorners, IDENTITY, OverlayMask, trackPoint, type Pyramid, type Similarity } from '../../src/engine/egoMotion';
+import { applySimilarity, bootstrapMotion, buildPyramid, estimateEgoMotion, findCorners, findSites, IDENTITY, OverlayMask, refineMatches, trackPoint, type Pyramid, type Similarity } from '../../src/engine/egoMotion';
 import type { GrayImage } from '../../src/engine/motion';
 
 // A textured world seen by a turning, zooming camera, with optional runners and score graphics drawn on top.
@@ -226,5 +226,54 @@ describe('a still camera', () => {
       step = e.sim;
     }
     expect(mask.coverage()).toBe(0);
+  });
+});
+
+describe('refineMatches', () => {
+  // A long lens on a track: thin slanted lane lines everywhere, and only three soft boards that show the turn along them.
+  const scene = (x: number, y: number) => {
+    let v = 70;
+    const q = (y - 0.25 * x) / 26;
+    if (Math.abs(q - Math.round(q)) * 26 < 0.8 && y - 0.25 * x > -40) v = 200;
+    for (const [bx, by] of [[90, 40], [330, 60], [560, 90]]) {
+      const inside = (x < bx ? 0 : 1) * (x > bx + 44 ? 0 : 1) * (y < by ? 0 : 1) * (y > by + 16 ? 0 : 1);
+      if (inside) v = 130 + 40 * Math.sin((x - bx) / 3.5);
+    }
+    return v;
+  };
+  /** Rendered at twice the size and averaged down, as the app does; the content is moved by (dx, dy) and zoomed by z. */
+  const shot = (dx: number, dy: number, z: number): GrayImage => {
+    const data = new Float32Array(W * H);
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        let sum = 0;
+        for (const j of [-0.25, 0.25]) for (const i of [-0.25, 0.25]) sum += scene((x + i - W / 2 - dx) / z + W / 2, (y + j - H / 2 - dy) / z + H / 2);
+        data[y * W + x] = sum / 4;
+      }
+    return { width: W, height: H, data };
+  };
+
+  it('finds the turn along the lane lines from a start that slid along them', () => {
+    const a = buildPyramid(shot(0, 0, 1));
+    for (const [dx, dy, z] of [[-14.3, -3.4, 0.995], [-17.6, -4.1, 0.99], [-20.45, -4.7, 1.004]]) {
+      const b = buildPyramid(shot(dx, dy, z));
+      const move = (x: number, y: number, slide: number) => ({ x: W / 2 + z * (x - W / 2) + dx + slide, y: H / 2 + z * (y - H / 2) + dy + 0.25 * slide });
+      const start = findCorners(a.levels[0]).map((p) => {
+        const q = move(p.x, p.y, 2.5);
+        return { x1: p.x, y1: p.y, x2: q.x, y2: q.y };
+      });
+      const m = refineMatches(a, b, findSites(a.levels[0], findCorners(a.levels[0])), start);
+      expect(m.length).toBeGreaterThan(100);
+      // Weighted error along x of everything that claims to know it.
+      let e = 0;
+      let w = 0;
+      for (const p of m) {
+        const [xx, xy, yy] = p.info!;
+        const own = xx - (xy * xy) / yy; // precision along x when y is free: next to nothing on a lane line
+        e += own * (p.x2 - move(p.x1, p.y1, 0).x);
+        w += own;
+      }
+      expect(Math.abs(e / w)).toBeLessThan(0.1);
+    }
   });
 });

@@ -14,11 +14,12 @@ import type { Box, Detection, TrackPoint } from './tracker';
 import { pickSeed, torsoFromBox } from './tracker';
 import { CAMERA_AWARE, FOLLOWER_DEFAULTS, RunnerFollower } from './follower';
 import { captureTimes, planSampling } from './sampling';
-import { bootstrapMotion, buildPyramid, composeSimilarity, estimateEgoMotion, findCorners, IDENTITY, OverlayMask, type Pyramid, type Similarity } from './egoMotion';
+import { bootstrapMotion, buildPyramid, composeSimilarity, estimateEgoMotion, findCorners, findSites, IDENTITY, OverlayMask, settleMotion, type Pyramid, type Similarity } from './egoMotion';
 import { apply, distort, mul, solveCameraPath, undistort, transpose, type CameraPose, type PairMatches, type Vec3 } from './cameraPath';
 import type { GrayImage } from './motion';
 import { poseAt } from './trackCamera';
 import { LaneGuide } from './laneGuide';
+import { findStripes, type Stripe } from './laneLines';
 import { followPack, type PackFrame } from './pack';
 import { PackWatch } from './packSearch';
 import { median } from './numeric';
@@ -53,7 +54,7 @@ export interface PoseSample extends CameraPose {
 export type PanStatus = 'tripod' | 'pan' | 'failed';
 
 export interface TrackingData {
-  version: 5;
+  version: 8;
   seed: { frame: number; x: number; y: number };
   points: TrackPoint[];
   /** Everybody who was followed, the chosen runner included. Empty when only one was followed. */
@@ -67,6 +68,8 @@ export interface TrackingData {
   pans: PanSample[];
   /** Full camera path (rotation and zoom). Empty for a tripod or when the motion could not be measured. */
   poses: PoseSample[];
+  /** Thin bright lines in some of the frames, lane lines among them (panning clips). */
+  stripes: { t: number; points: Stripe[] }[];
   panStatus: PanStatus;
   /** Median reprojection error of background points after the solve, as an angle (radians). */
   panSpreadRad: number;
@@ -75,9 +78,19 @@ export interface TrackingData {
   /** Suggested first-movement frame (block / standing starts), if found. */
   startSuggestion: number | null;
   createdAt: number;
+  /** The coach's answers it was made with (missing in tracks from before they were kept). */
+  slowMo?: number;
+  cameraKind?: 'tripod' | 'pan';
 }
 
-export const TRACKING_VERSION = 5;
+/** Can a new tracking build on this one? Not if the coach has since said something else about slow motion or the camera. */
+export function sameAnswers(t: TrackingData, now: { slowMo: number; cameraKind: 'tripod' | 'pan' }): boolean {
+  if (t.slowMo !== undefined && Math.abs(t.slowMo / now.slowMo - 1) > 0.05) return false;
+  // Without a camera path: was the camera measured and found still, or only said to be?
+  return now.cameraKind === 'tripod' ? !t.poses.length : t.poses.length > 0 || t.cameraKind === 'pan';
+}
+
+export const TRACKING_VERSION = 8;
 
 export interface TrackingInput {
   pts: readonly number[];
@@ -118,24 +131,71 @@ const LINK_LAGS = [6, 15];
 
 const UPRIGHT_AFTER_S = 1.8;
 
+/** Real seconds between frames searched for painted lines. */
+const STRIPES_EVERY_S = 0.3;
+
 interface CameraMotion {
   poses: PoseSample[];
   k1: number;
   repeated: number[];
+  stripes: TrackingData['stripes'];
   status: PanStatus;
   spreadRad: number;
   coverage: number;
 }
 
-async function measureCamera(input: TrackingInput, wanted: readonly number[], progress: (done: number) => void): Promise<CameraMotion> {
+/**
+ * How much to stretch a dim or flat picture (dusk, indoor hall, haze). What counts as a corner, as texture and as "has
+ * changed" is measured in grey levels; without this only the bright on-screen graphics are left, which stand still.
+ */
+function contrastGain(im: GrayImage): number {
+  const { width: W, height: H, data: d } = im;
+  // Range of brightness within each block of the picture; the graphics fill only a few of the blocks.
+  const ranges: number[] = [];
+  for (let j = 0; j < 9; j++) {
+    for (let i = 0; i < 16; i++) {
+      const v: number[] = [];
+      for (let y = Math.floor((j * H) / 9); y < Math.floor(((j + 1) * H) / 9); y += 2) for (let x = Math.floor((i * W) / 16); x < Math.floor(((i + 1) * W) / 16); x += 2) v.push(d[y * W + x]);
+      v.sort((a, b) => a - b);
+      ranges.push(v[Math.floor(0.95 * v.length)] - v[Math.floor(0.05 * v.length)]);
+    }
+  }
+  ranges.sort((a, b) => a - b);
+  // Grain is stretched too, and must not pass for texture: its size, from how pixels differ from their four neighbours.
+  const rough: number[] = [];
+  for (let y = 1; y < H - 1; y += 3) for (let i = y * W + 1; i < (y + 1) * W - 1; i += 3) rough.push(Math.abs(4 * d[i] - d[i - 1] - d[i + 1] - d[i - W] - d[i + W]));
+  const grain = median(rough) / (0.6745 * Math.sqrt(20));
+  return Math.max(1, Math.min(4, CONTRAST / Math.max(1, ranges[Math.floor(0.75 * ranges.length)]), GRAIN / Math.max(0.1, grain)));
+}
+/** Grey levels between dark and bright within the livelier blocks of the picture that need no stretching. */
+const CONTRAST = 80;
+/** Pixel noise (1σ, grey levels) that stretching may lead to. */
+const GRAIN = 4;
+
+/** The same motion going on for `k` times as long. */
+function overTime(s: Similarity, k: number): Similarity {
+  if (!(k > 0) || !Number.isFinite(k) || Math.abs(k - 1) < 0.02) return s;
+  return { a: 1 + k * (s.a - 1), b: k * s.b, tx: k * s.tx, ty: k * s.ty };
+}
+
+/** Middle value of several motions, so that one false step among them does not count. */
+const typical = (s: readonly Similarity[]): Similarity => ({ a: median(s.map((q) => q.a)), b: median(s.map((q) => q.b)), tx: median(s.map((q) => q.tx)), ty: median(s.map((q) => q.ty)) });
+
+/** Camera path of a clip. Exported so that it can be checked offline, from saved frames. */
+export async function measureCamera(input: TrackingInput, wanted: readonly number[], progress: (done: number) => void): Promise<CameraMotion> {
   const { pts, provider } = input;
-  const none = (status: PanStatus): CameraMotion => ({ poses: [], k1: 0, repeated: [], status, spreadRad: 0, coverage: status === 'tripod' ? 1 : 0 });
+  const none = (status: PanStatus): CameraMotion => ({ poses: [], k1: 0, repeated: [], stripes: [], status, spreadRad: 0, coverage: status === 'tripod' ? 1 : 0 });
   const overlay = new OverlayMask();
   const pairs: PairMatches[] = [];
   const steps: Similarity[] = [];
   const repeated: number[] = [];
+  const stripes: TrackingData['stripes'] = [];
   const ring: { i: number; pyr: Pyramid; cum: Similarity }[] = [];
   let step = IDENTITY;
+  /** Seconds between the two frames `step` was measured on. */
+  let stepS = 1;
+  /** The last few steps, per second. */
+  const recent: Similarity[] = [];
   let tried = 0;
   let good = 0;
   let width = 0;
@@ -152,6 +212,7 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
   const LEAD = 6;
   const lead: Pyramid[] = [];
   let next = request(0);
+  let gain: number | null = null;
   /** Next frame, 'end' after the last one, or null if the provider has no picture. */
   const take = async (): Promise<Pyramid | 'end' | null> => {
     while (asked < wanted.length) {
@@ -164,7 +225,9 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
       }
       if (!g) return null;
       frames.push(f);
-      return buildPyramid(g);
+      if (pts[f] - (stripes[stripes.length - 1]?.t ?? -Infinity) >= STRIPES_EVERY_S * input.slowMo) stripes.push({ t: pts[f], points: findStripes(g, input.grayDownscale) });
+      gain ??= contrastGain(g);
+      return buildPyramid(gain > 1 ? { ...g, data: g.data.map((v) => v * gain!) } : g);
     }
     return 'end';
   };
@@ -177,6 +240,7 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
   }
   if (lead.length < 2) return none('failed');
   step = bootstrapMotion(lead);
+  stepS = median(frames.slice(1).map((f, i) => pts[f] - pts[frames[i]]));
   let prev = lead[0];
   width = prev.levels[0].width;
   height = prev.levels[0].height;
@@ -189,23 +253,37 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
     if (cur === 'end') break;
     const changed = overlay.update(prev.levels[0], cur.levels[0]);
     const same = changed < 0.01;
+    // A frame may be missing (not displayable, or never recorded): the camera has turned that much further.
+    const dt = pts[frames[i]] - pts[frames[i - 1]];
+    const expected = overTime(step, dt / stepS);
+    const moving = changed > 0.35;
     const usable = (p: { x: number; y: number }) => overlay.coverage() > 0.3 || !overlay.has(p.x, p.y);
+    const corners = findCorners(prev.levels[0], 16, 9, 2).filter(usable);
     const e = estimateEgoMotion(prev, cur, {
-      predicted: same ? IDENTITY : step,
-      corners: findCorners(prev.levels[0], 16, 9, 2).filter(usable),
-      moving: changed > 0.35,
+      predicted: same ? IDENTITY : expected,
+      corners,
+      moving,
       priorSigmaPx: 0.0125 * width,
       tolPx: 1.2,
       radiusPx: same ? 0 : 0.0375 * width,
     });
     tried++;
-    if (e.ok) {
-      good++;
-      pairs.push({ from: i - 1, to: i, matches: e.matches });
+    let motion = same ? IDENTITY : expected;
+    if (e.ok) good++;
+    if (e.ok || !same) {
+      const sites = findSites(prev.levels[0], corners).filter(usable);
+      const usual = recent.length ? overTime(typical(recent), dt) : expected;
+      const m = settleMotion(prev, cur, sites, e.ok ? e : null, same ? [] : [expected, usual], moving, 1.2, usual, recent.length < 3);
+      motion = m.sim;
+      if (m.matches.length) pairs.push({ from: i - 1, to: i, matches: m.matches, fine: m.fine, tracked: e.ok ? e.matches : [] });
     }
-    const motion = e.ok ? e.sim : same ? IDENTITY : step;
     if (same) repeated.push(frames[i]);
-    else step = motion;
+    else {
+      step = motion;
+      stepS = dt;
+      recent.push(overTime(motion, 1 / dt));
+      if (recent.length > 9) recent.shift();
+    }
     steps.push(motion);
     for (const r of ring) r.cum = composeSimilarity(motion, r.cum);
     if (i % 3 === 0) {
@@ -247,6 +325,7 @@ async function measureCamera(input: TrackingInput, wanted: readonly number[], pr
     poses: res.poses.map((q, i) => ({ frame: frames[i], t: pts[frames[i]], R: q.R, f: q.f * input.grayDownscale })),
     k1: res.k1,
     repeated,
+    stripes,
     status: 'pan',
     spreadRad: res.residualPx / median(res.poses.map((q) => q.f)),
     coverage,
@@ -300,8 +379,11 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   const camFrames = plan.keyframes;
 
   // Everybody was followed before: only the choice of runner is new.
-  const prior = input.previous;
-  if (prior?.pack.length && prior.framesAnalysed.length && prior.framesAnalysed[0] <= plan.frames[0] && prior.framesAnalysed[prior.framesAnalysed.length - 1] >= plan.frames[plan.frames.length - 1]) {
+  const prior = input.previous && sameAnswers(input.previous, input) ? input.previous : null;
+  // Away from the marks not every planned frame is looked at (thinOut), so its ends may lie a little inside the plan's.
+  const slack = input.slowMo / 15;
+  const reaches = (done: readonly number[]) => done.length > 0 && pts[done[0]] <= pts[plan.frames[0]] + slack && pts[done[done.length - 1]] >= pts[plan.frames[plan.frames.length - 1]] - slack;
+  if (prior?.pack.length && reaches(prior.framesAnalysed)) {
     const points = trackAt(prior.pack, seed);
     if (points) return { ...prior, seed, points, startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo), createdAt: Date.now() };
   }
@@ -311,14 +393,14 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   if (!seedDet) throw new RunnerNotFound('No person was found where you tapped. Step to a frame where the runner is clearly visible (upright, not hidden) and tap their torso.');
 
   // ---------- Camera ----------
-  const old = input.previous;
+  const old = prior;
   const covers = !!old && old.poses.length > 0 && old.poses[0].frame <= camFrames[0] && old.poses[old.poses.length - 1].frame >= camFrames[camFrames.length - 1];
   const needCamera = input.cameraKind !== 'tripod' && !covers;
   const total = (needCamera ? camFrames.length : 0) + new Set([...plan.frames, seed.frame]).size;
   let camera: CameraMotion;
-  if (covers) camera = { poses: old!.poses, k1: old!.k1, repeated: old!.repeated, status: 'pan', spreadRad: old!.panSpreadRad, coverage: old!.panCoverage };
+  if (covers) camera = { poses: old!.poses, k1: old!.k1, repeated: old!.repeated, stripes: old!.stripes, status: 'pan', spreadRad: old!.panSpreadRad, coverage: old!.panCoverage };
   else if (needCamera) camera = await measureCamera(input, camFrames, (n) => input.onProgress?.(n, total, 'camera'));
-  else camera = { poses: [], k1: 0, repeated: [], status: 'tripod', spreadRad: 0, coverage: 1 };
+  else camera = { poses: [], k1: 0, repeated: [], stripes: [], status: 'tripod', spreadRad: 0, coverage: 1 };
   const before = needCamera ? camFrames.length : 0;
 
   // ---------- Runner ----------
@@ -408,11 +490,14 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     pans,
     poses: camera.poses,
     k1: camera.k1,
+    stripes: camera.stripes,
     panStatus: camera.status,
     panSpreadRad: camera.spreadRad,
     panCoverage: camera.coverage,
     startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo),
     createdAt: Date.now(),
+    slowMo: input.slowMo,
+    cameraKind: input.cameraKind,
   };
 }
 

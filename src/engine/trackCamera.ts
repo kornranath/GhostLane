@@ -14,7 +14,8 @@
 
 import type { CalibrationLine, Confidence } from '../types';
 import { I3, apply, cross, distort, dot, expSO3, logSO3, mul, normalise, transpose, undistort, type CameraPose, type Mat3, type Vec3 } from './cameraPath';
-import { levenbergMarquardt, median, solveLinear } from './numeric';
+import type { Stripe } from './laneLines';
+import { levenbergMarquardt, median, solveLinear, sumSq } from './numeric';
 import type { PoseSample } from './trackingPipeline';
 
 /** Camera orientation and focal length at a time: rotation interpolated on the sphere, zoom in log scale. Clamped. */
@@ -41,6 +42,9 @@ export function poseAt(poses: readonly PoseSample[], t: number): CameraPose {
 export interface TrackCamera {
   /** Screen position (video pixels) of a world point at video time t; null when it is behind the camera. */
   project(s: number, y: number, z: number, t: number): { x: number; y: number } | null;
+  /** The same point as the camera has it, wherever it is: z is the depth, x and y are pixels from the middle of the
+   *  picture times that depth. (x, y) says which way to turn to see it, also beside or behind the camera (z ≤ 0). */
+  toward(s: number, y: number, z: number, t: number): { x: number; y: number; z: number };
   /** Point of the ground seen at a pixel; null above the horizon. */
   groundAt(x: number, y: number, t: number): { s: number; y: number } | null;
   /** Track distance of a runner whose torso is seen at a pixel. The runner is somewhere above the middle of the
@@ -86,6 +90,10 @@ export interface TrackCameraInput {
   sprintTimeS?: number | null;
   /** Seconds after the start before the runner counts as upright (0 for a flying start). Default 1.5. */
   uprightAfterS?: number;
+  /** Thin bright lines seen in some frames (laneLines.ts), full-resolution pixels. Lane lines among them pin the camera down. */
+  stripes?: readonly { t: number; points: readonly Stripe[] }[];
+  /** Torso points of the other runners while upright, one list each: they tell which lane is whose (see laneCost). */
+  others?: readonly (readonly { t: number; x: number; y: number }[])[];
 }
 
 export interface TrackCameraResult {
@@ -103,13 +111,39 @@ export interface TrackCameraResult {
   /** Correction of the camera path's focal length found by the solve (1 = none). */
   focalScale: number;
   confidence: Confidence;
+  /** Width of the painted lanes the camera was fitted to, m; null when none were recognised. */
+  laneWidthM: number | null;
 }
 
 const TORSO_FRACTION = 0.63;
 const LANE_WIDTH_M = 1.22;
 /** Mean height of a sprinting runner's lowest visible point (0 in stance, 5–15 cm in flight). */
 const FOOT_Z_M = 0.06;
+/** Boxes of blurred runners often end at the shins, so the foot reading may lie well above the ground, which moves the runner up
+ *  to a lane away from the camera until painted lanes are recognised. Looser (0.1), the ghost stands better without them but
+ *  the splits of the broadcast clip are up to 0.16 s off instead of 0.05 s: the time counts. */
 const FOOT_Z_SIGMA_M = 0.03;
+/** A foot is on the ground at least once within this time either way, s: the lowest reading counts. Where there are
+ *  several, the second lowest: a box that swallowed a neighbour nearer the camera reaches below the runner's feet. */
+const STANCE_S = 0.25;
+/** Lanes are painted 1.22 m wide, on many American school tracks 42 inches. The race distance tells which. */
+const LANE_WIDTHS_M = [LANE_WIDTH_M, 1.067];
+/** Painted lines: 1σ of a point, pixels at 1280 (mostly the camera path, not the reading), and how many count as independent. */
+const PAINT_SIGMA_PX = 1.5;
+const PAINT_EFFECTIVE = 60;
+/** Where the pose puts the torso (middle of shoulders and hips) of an upright sprinter, body heights. Standing it is 0.67
+ *  (hips 0.53, shoulders 0.82); bent knees and the lean take a little off. */
+const UPRIGHT_TORSO_FRACTION = 0.65;
+/** 1σ of a runner's torso height about that, for an average body or, for the tapped one, his own; metres. */
+const OTHER_TORSO_SIGMA_M = 0.08;
+const OWN_TORSO_SIGMA_M = 0.07;
+const TYPICAL_HEIGHT_M = 1.76;
+/** 1σ of how far from the middle of the lane somebody runs, m. */
+const OFF_LANE_SIGMA_M = 0.15;
+/** χ² of somebody who runs in no lane. */
+const NO_LANE = 16;
+/** Two readings of who runs in which lane must differ by this much (in χ²: 2σ), or the lines are not used. */
+const LANE_CLEAR = 4;
 /**
  * Every sprint from rest follows v = vmax·(1 − e^(−t/τ)) closely; with the distance and total time known only τ
  * is open. Real races stray from that by well under this much (fading included), while two lines alone leave the
@@ -149,6 +183,8 @@ export function frameToTime(poses: readonly PoseSample[], frame: number | undefi
 }
 
 interface Obs {
+  /** Number of its moment: observations of one frame share their view. */
+  at: number;
   /** Pose interval the observation falls in, and how far along it (0..1). */
   k: number;
   u: number;
@@ -302,11 +338,21 @@ function makeCamera(path: CorrectedPath, Rw: Mat3, s0: number, L: number, h: num
       if (q[2] < 0.05) return null;
       const ux = (f * q[0]) / q[2];
       const uy = (f * q[1]) / q[2];
-      // Back through the lens: solve x·(1 + κr²) = u. Far outside the picture the lens model means nothing.
-      const u2 = Math.min(ux * ux + uy * uy, 4 * (cx * cx + cy * cy));
+      // Back through the lens: solve x·(1 + κr²) = u. Far outside the picture the lens model means nothing: there the
+      // scale found at its limit is kept (extrapolated, points a long way out came back on the wrong side).
+      const r = Math.hypot(ux, uy);
+      const k = Math.min(1, (2 * Math.hypot(cx, cy)) / Math.max(r, 1e-9));
+      const u2 = (k * r) ** 2;
       let m = 1;
-      for (let i = 0; i < 6; i++) m = 1 / (1 + kappa * u2 * m * m);
-      return distort(cx + ux * m, cy + uy * m, k1, 2 * cx, 2 * cy);
+      for (let i = 0; i < 6; i++) m -= (m * (1 + kappa * u2 * m * m) - 1) / Math.max(0.2, 1 + 3 * kappa * u2 * m * m);
+      m = Math.max(0.3, Math.min(2, m));
+      const p = distort(cx + k * ux * m, cy + k * uy * m, k1, 2 * cx, 2 * cy);
+      return k === 1 ? p : { x: cx + (p.x - cx) / k, y: cy + (p.y - cy) / k };
+    },
+    toward(s, y, z, t) {
+      const { M, f } = at(t);
+      const q = apply(M, [dir * (s - s0), y + L, z - h]);
+      return { x: f * q[0], y: f * q[1], z: q[2] };
     },
     groundAt(x, y, t) {
       const d = ray(x, y, t);
@@ -339,6 +385,34 @@ function smallestEigenvector(M: readonly number[]): Vec3 {
   return v;
 }
 
+/**
+ * How badly (χ²) the others fit the lanes if the tapped runner's torso is z above the ground, its plane `drop` below the camera.
+ * `steep`: how steeply the camera looks down at each torso line (tangent, across the track), the tapped runner first.
+ *
+ * Painted lines say where lanes are, not which one the runner is in: a torso 1.2 m up looks the same as one 0.8 m up a lane
+ * nearer. One body often leaves that open (people differ, and few run in the very middle), everybody together does not,
+ * least of all when the track ends `lanesBeyond` lanes further out.
+ */
+export function laneCost(steep: readonly number[], L: number, drop: number, z: number, laneM: number, lanesBeyond = 10): number {
+  const own = steep[0];
+  const sideways = OFF_LANE_SIGMA_M * own;
+  // Steeper is nearer: walk away from the camera, everybody in a lane of his own, none in the tapped runner's (0).
+  // best[i + 1]: least cost of everybody so far, the last one placed in lane i − N or nearer; best[0]: nobody in a lane.
+  const N = 10;
+  let best = new Array<number>(2 * N + 2).fill(0);
+  for (const e of steep.slice(1).sort((a, b) => b - a)) {
+    const next = [best[0] + NO_LANE];
+    for (let i = 0; i <= 2 * N; i++) {
+      next[i + 1] = Math.min(next[i], best[i + 1] + NO_LANE);
+      if (i === N || i - N > lanesBeyond) continue;
+      const r = (drop + z - e * (L + laneM * (i - N)) - UPRIGHT_TORSO_FRACTION * TYPICAL_HEIGHT_M) / Math.hypot(OTHER_TORSO_SIGMA_M, sideways);
+      next[i + 1] = Math.min(next[i + 1], best[i] + r * r);
+    }
+    best = next;
+  }
+  return best[2 * N + 1] + (lanesBeyond < 0 ? NO_LANE : 0);
+}
+
 export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | null {
   const { poses, width, height } = input;
   const lines = input.lines.filter((l) => Number.isFinite(l.near.x) && Number.isFinite(l.near.y));
@@ -354,9 +428,12 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
   const H = input.athleteHeightM;
   const path = new CorrectedPath(poses);
   const k1 = input.k1 ?? 0;
+  const moments = new Map<number, number>();
   const obs = (t: number, px: number, py: number): Obs => {
     const { x, y } = undistort(px, py, k1, width, height);
-    return { ...path.locate(t), x: x - cx, y: y - cy };
+    let at = moments.get(t);
+    if (at === undefined) moments.set(t, (at = moments.size));
+    return { at, ...path.locate(t), x: x - cx, y: y - cy };
   };
 
   const edgeSigma = k1 !== 0 ? SOLVED_DISTORTION_SIGMA : EDGE_DISTORTION_SIGMA * Math.min(1, Math.max(0.3, path.typicalF / (2 * width)));
@@ -385,7 +462,12 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
   const boxes = upright.flatMap((p) => (p.h !== null && p.h > 0 ? [p.h] : []));
   const hMed = boxes.length ? median(boxes) : 0.1 * height;
   const torso = pick(upright, MAX).map((p) => ({ o: obs(p.t, p.torso.x, p.torso.y), sigma: Math.max(1.5, 0.035 * (p.h ?? hMed)) }));
-  const feet = pick(pts, MAX).flatMap((p) => (p.footY === null ? [] : [{ o: obs(p.t, p.torso.x, p.footY), sigma: Math.max(2, 0.07 * (p.h ?? hMed)) }]));
+  const footed = pts.filter((p) => p.footY !== null);
+  const lowest = (p: (typeof pts)[number]) => {
+    const near = footed.filter((q) => Math.abs(q.tRel - p.tRel) <= STANCE_S).map((q) => q.footY! - q.torso.y).sort((a, b) => b - a);
+    return p.torso.y + near[near.length > 3 ? 1 : 0];
+  };
+  const feet = pick(pts, MAX).flatMap((p) => (p.footY === null ? [] : [{ o: obs(p.t, p.torso.x, lowest(p)), sigma: Math.max(2, 0.07 * (p.h ?? hMed)) }]));
   const heads = pick(upright, MAX).flatMap((p) => (p.boxTop === null ? [] : [{ o: obs(p.t, p.torso.x, p.boxTop), sigma: Math.max(2, 0.05 * (p.h ?? hMed)) }]));
   // Neighbouring frames share their errors (stride, box habits): count about 4 independent samples a second.
   const eff = Math.min(40, 4 * Math.max(1, pts[pts.length - 1].tRel - pts[0].tRel));
@@ -396,17 +478,11 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
   const level = pick(pts, 7).map((p) => obs(p.t, cx, cy));
 
   // Views per path correction, kept for the few in play while the solver differentiates.
-  const views = new Map<string, Map<Obs, View>>();
+  let views: { fix: PathFix; seen: View[] }[] = [];
   const viewOf = (o: Obs, fix: PathFix): View => {
-    const key = `${fix.g}|${fix.bx}|${fix.by}`;
-    let m = views.get(key);
-    if (!m) {
-      if (views.size > 12) views.clear();
-      views.set(key, (m = new Map()));
-    }
-    let v = m.get(o);
-    if (!v) m.set(o, (v = path.view(o.k, o.u, fix)));
-    return v;
+    let v = views.find((q) => q.fix.g === fix.g && q.fix.bx === fix.bx && q.fix.by === fix.by);
+    if (!v) views = [(v = { fix, seen: [] }), ...views.slice(0, 11)];
+    return (v.seen[o.at] ??= path.view(o.k, o.u, fix));
   };
   /** Viewing direction of an observation in reference axes. */
   const rayRef = (o: Obs, fix: PathFix): Vec3 => {
@@ -447,6 +523,12 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
   /** Plane through the camera and the lane line at height z (contains the track axis). */
   const lanePlane = (Rw: Mat3, L: number, h: number, z: number) => normalise(apply(Rw, [0, h - z, L]));
 
+  /** Points on painted lane lines, once recognised: y is where that line runs. */
+  let painted: { o: Obs; y: number }[] = [];
+  const onPaint = ({ Rw, L, h, fix }: ReturnType<typeof build>, sigmaPx: number): number[] => {
+    const w = Math.sqrt(Math.min(1, PAINT_EFFECTIVE / painted.length));
+    return painted.map(({ o, y }) => w * soft(planePx(o, lanePlane(Rw, L + y, h, 0), fix) / (sigmaPx * pxUnit)));
+  };
   /** `sub`: use every sub-th sample. `coarse`: first pass from a rough start, where the lines must keep pulling
    *  however far off they are (the robust form would write them off as mistakes). */
   const residualsFor = (R0: Mat3, sub: number, coarse = false) => (p: readonly number[]): number[] => {
@@ -467,8 +549,13 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
       for (let i = 0; i < set.length; i += sub) r.push(w * soft(planePx(set[i].o, N, fix) / set[i].sigma));
     };
     along(torso, zt);
-    along(feet, zf);
-    along(heads, H * pf);
+    if (painted.length) {
+      // The ground is seen now: no need to guess it from bodies, whose boxes end anywhere between the shins and the shadow.
+      r.push(...onPaint(build(p, R0), coarse ? 4 * PAINT_SIGMA_PX : PAINT_SIGMA_PX));
+    } else {
+      along(feet, zf);
+      along(heads, H * pf);
+    }
     // People hold (and mount) cameras roughly level.
     for (const o of level) {
       const { R } = viewOf(o, fix);
@@ -578,8 +665,162 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
     .sort((a, b) => a.cost - b.cost)
     .slice(0, 2)
     .map((c) => ({ R0: c.R0, fit: levenbergMarquardt(residualsFor(c.R0, 1), c.p, { lower, upper, maxIter: 60, tol: 1e-7 }) }));
-  const { R0, fit } = rough.sort((a, b) => a.fit.cost - b.fit.cost)[0];
+  const first = rough.sort((a, b) => a.fit.cost - b.fit.cost)[0];
+  const R0 = first.R0;
+  let fit = first.fit;
   const residuals = residualsFor(R0, 1);
+  let laneM: number | null = null;
+
+  // ---------- Painted lanes ----------
+  // The camera is now right to within a lane sideways, which leaves two questions: which painted line is which, and how
+  // wide the lanes are. Then everything is settled once more on the lines themselves.
+  const marksSeen = (input.stripes ?? []).map(({ t, points }) => ({
+    t,
+    points: points.map((q) => ({ o: obs(t, q.x, q.y), ahead: obs(t, q.x + 6 * Math.cos(q.a), q.y + 6 * Math.sin(q.a)) })),
+  }));
+  type Cam = ReturnType<typeof build>;
+  const look = (o: Obs, c: Cam) => apply(transpose(c.Rw), rayRef(o, c.fix));
+  /** Lines that run along the track, per frame: where across it. */
+  const alongTrack = (c: Cam) =>
+    marksSeen.map(({ points }) =>
+      points.flatMap(({ o, ahead }) => {
+        const a = look(o, c);
+        const b = look(ahead, c);
+        if (a[2] > -1e-3 || b[2] > -1e-3) return [];
+        const [ya, yb] = [a, b].map((d) => (-c.h * d[1]) / d[2] - c.L);
+        const [xa, xb] = [a, b].map((d) => (-c.h * d[0]) / d[2]);
+        const s = c.s0 + dir * xa;
+        return Math.abs(ya) < 11 && Math.abs(yb - ya) < 0.08 * Math.abs(xb - xa) && s > input.startM && s < input.finishM + 5 ? [{ o, y: ya, s }] : [];
+      }),
+    );
+  const lineOf = (y: number, w: number) => (Math.floor(y / w) + 0.5) * w;
+  /** How far the lines lie to the far side of where they should be (runner in the middle of a lane), by frame. */
+  const offsets = (frames: ReturnType<typeof alongTrack>, w: number): (number | null)[] => {
+    const best = frames.map((ps) => {
+      const near = ps.filter((p) => Math.abs(p.y) < 3.2);
+      let top = { c: 0, q: 0 };
+      if (near.length < 8) return top;
+      for (let i = 0; i < 40; i++) {
+        const c = (i / 40 - 0.5) * w;
+        let q = 0;
+        let n = 0;
+        for (const { y } of near) {
+          const weight = Math.exp((-y * y) / 8);
+          n += weight;
+          q += weight * Math.exp(-(((y - c - lineOf(y - c, w)) / 0.1) ** 2) / 2);
+        }
+        if (q / n > top.q) top = { c, q: q / n };
+      }
+      return top;
+    });
+    // From the clearest frame outwards: the camera errs by nearly the same amount in the next frame.
+    const from = best.reduce((a, b, i) => (b.q > best[a].q ? i : a), 0);
+    const out: (number | null)[] = best.map(() => null);
+    for (const way of [1, -1]) {
+      let last = best[from].c;
+      for (let i = from; i >= 0 && i < best.length; i += way) {
+        if (best[i].q < 0.4) continue;
+        out[i] = last = best[i].c + w * Math.round((last - best[i].c) / w);
+      }
+    }
+    return out;
+  };
+  /** Steepness of the lines of sight to somebody's torso (median), and speed along the track wherever across it. */
+  const steepness = (os: readonly Obs[], c: Cam) => median(os.map((o) => look(o, c)).map((d) => (d[1] > 1e-3 ? -d[2] / d[1] : 0)));
+  const speed = (os: readonly Obs[], span: number, c: Cam) => {
+    const [a, b] = [os[0], os[os.length - 1]].map((o) => look(o, c)).map((d) => (dir * d[0]) / Math.max(1e-6, -d[2]));
+    return (b - a) / Math.max(1e-6, span);
+  };
+  const recogniseLanes = () => {
+    const c0 = build(fit.params, R0);
+    const seen = alongTrack(c0);
+    const mine = torso.map((q) => q.o);
+    const pace = speed(mine, upright[upright.length - 1].t - upright[0].t, c0);
+    // Officials and spectators who walk or run along are in no lane.
+    const rivals = (input.others ?? [])
+      .filter((q) => q.length >= 4)
+      .map((q) => ({ os: pick(q, 40).map((k) => obs(k.t, k.x, k.y)), span: q[q.length - 1].t - q[0].t }))
+      .filter((q) => speed(q.os, q.span, c0) > 0.75 * pace)
+      .sort((a, b) => b.span - a.span)
+      .map((q) => q.os)
+      // Somebody followed in pieces counts once.
+      .filter((os, i, all) => [mine, ...all.slice(0, i)].every((o) => Math.abs(1 / steepness(os, c0) - 1 / steepness(o, c0)) * (c0.h - c0.zt) > 0.4));
+    /** χ² of everybody's place in the lanes, for this camera with the ground `up` metres lower. */
+    const placed = (c: Cam, up: number, w: number, beyond?: number) => laneCost([mine, ...rivals].map((os) => steepness(os, c)), c.L, c.h - c.zt, c.zt + up, w, beyond);
+    /** Lanes on the far side of the tapped runner's: up to the first line that is not there where it would be in the picture. */
+    const lanesBeyond = (c: Cam, w: number): number => {
+      const cam = makeCamera(path, c.Rw, c.s0, c.L, c.h, dir, c.fix, k1, cx, cy);
+      const frames = alongTrack(c);
+      for (let n = 0; n < 8; n++) {
+        const y = (n + 0.5) * w;
+        let there = 0;
+        let due = 0;
+        marksSeen.forEach(({ t }, i) => {
+          for (let s = input.startM + 5; s <= input.finishM; s += 5) {
+            const p = cam.project(s, y, 0, t);
+            if (!p || p.x < 0.05 * width || p.x > 0.95 * width || p.y < 0.05 * height || p.y > 0.95 * height) continue;
+            due++;
+            if (frames[i].some((q) => Math.abs(q.y - y) < 0.2 * w && Math.abs(q.s - s) < 2.5)) there++;
+          }
+        });
+        if (due >= 20 && there < 0.25 * due) return n - 1;
+      }
+      return 10;
+    };
+    /** Fit the camera to the lines, given how far they are off now. */
+    const settle = (w: number, off: readonly (number | null)[], up: number) => {
+      let p = [...fit.params];
+      p[5] = Math.log(Math.max(0.4, c0.h + up));
+      p[6] = Math.min(upper[6], Math.max(lower[6], c0.zt + up));
+      let cost = Infinity;
+      // Nearest lines first: farther ones are only told apart once the scale is right.
+      for (const [round, reach] of [2, 4, 8].entries()) {
+        const frames = round ? alongTrack(build(p, R0)) : seen;
+        const all = frames.flatMap((ps, i) => {
+          const c = round ? 0 : off[i];
+          return c === null ? [] : ps.map(({ o, y }) => ({ o, y: lineOf(y - c, w) })).filter((q) => Math.abs(q.y) < reach * w);
+        });
+        if (all.length < 40) return null;
+        painted = pick(all, 120);
+        const r = levenbergMarquardt(residualsFor(R0, 1, round === 0), p, { lower, upper, maxIter: 12, tol: 1e-4 });
+        p = r.params;
+        cost = r.cost;
+      }
+      // Which lane: by the others, by his own height, and by where he meets the marks and lines (parallax). The painted points
+      // are not the same ones for each answer.
+      const c = build(p, R0);
+      const paint = sumSq(onPaint(c, PAINT_SIGMA_PX));
+      const place = cost - paint + placed(c, 0, w, lanesBeyond(c, w));
+      return paint < 1.5 * PAINT_EFFECTIVE ? { w, p, painted, place } : null;
+    };
+    const own = steepness(mine, c0);
+    const fits = LANE_WIDTHS_M.flatMap((w) => {
+      painted = [];
+      const off = offsets(seen, w);
+      const known = off.filter((c): c is number => c !== null);
+      if (known.length < 4) return [];
+      const mid = median(known);
+      // Which lane is his? A first look, then a second one with the camera each answer leads to.
+      const ways = [-1, 0, 1]
+        .map((k) => ({ k, up: -(mid + k * w) * own }))
+        .map((q) => ({ ...q, c: placed(c0, q.up, w) + ((c0.zt + q.up - UPRIGHT_TORSO_FRACTION * H) / Math.hypot(OWN_TORSO_SIGMA_M, OFF_LANE_SIGMA_M * own)) ** 2 }));
+      const least = Math.min(...ways.map((q) => q.c));
+      const done = ways.filter((q) => q.c < least + 8).flatMap((q) => settle(w, off.map((c) => (c === null ? null : c + q.k * w)), q.up) ?? []);
+      done.sort((a, b) => a.place - b.place);
+      return done.length ? [{ ...done[0], clear: !(done[1]?.place - done[0].place < LANE_CLEAR) }] : [];
+    });
+    painted = [];
+    const best = fits.sort((a, b) => a.place - b.place)[0];
+    return best?.clear ? best : null;
+  };
+  if (marksSeen.length) {
+    const r = recogniseLanes();
+    if (r) {
+      laneM = r.w;
+      painted = r.painted;
+      fit = levenbergMarquardt(residuals, r.p, { lower, upper, maxIter: 30, tol: 1e-6 });
+    }
+  }
   const P = fit.params;
   const sol = build(P, R0);
   const cameraFor = (p: readonly number[]) => {
@@ -604,7 +845,7 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
     return rp.map((v, i) => (v - rm[i]) / (2 * step[j]));
   });
   const JtJ = cols.map((a, i) => cols.map((b, j) => a.reduce((acc, v, k) => acc + v * b[k], i === j ? 1e-9 : 0)));
-  const chi = Math.max(1, fit.cost / Math.max(1, lineObs.length + 3 * eff + 6 - m));
+  const chi = Math.max(1, fit.cost / Math.max(1, lineObs.length + (painted.length ? eff + Math.min(PAINT_EFFECTIVE, painted.length) : 3 * eff) + 6 - m));
   const cov = P.map((_, c) => solveLinear(JtJ, P.map((__, k) => (k === c ? 1 : 0))));
   const variants = P.map((_, j) => [cameraFor(nudged(j, 1)), cameraFor(nudged(j, -1))] as const);
   const sigmaS = (t: number, x: number, y: number) => {
@@ -634,6 +875,7 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
     laneRmsPx,
     sigmaS,
     focalScale: sol.fix.g,
+    laneWidthM: laneM,
     confidence: rank === 2 ? 'high' : rank === 1 ? 'medium' : 'low',
   };
 }

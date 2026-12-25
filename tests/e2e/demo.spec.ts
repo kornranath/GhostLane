@@ -114,6 +114,23 @@ test('layout: the page never scrolls sideways (phone and desktop)', async ({ pag
   expect(await fits()).toBe(true);
 });
 
+test('layout: the gap makes room for the tapping prompt on a phone', async ({ page }) => {
+  await loadDemo(page);
+  for (let i = 0; i < 25; i++) await page.getByRole('button', { name: /Forward 10 frames/ }).click();
+  const gap = page.getByTestId('hud-gap');
+  await expect(gap).toBeVisible();
+  await page.getByRole('tab', { name: 'Analyse' }).click();
+  await page.getByTestId('pick-runner').click();
+  const prompt = page.getByTestId('seed-prompt');
+  await expect(prompt).toBeVisible();
+  const a = await prompt.boundingBox();
+  const b = await gap.boundingBox();
+  if (b) expect(a!.y >= b.y + b.height || a!.y + a!.height <= b.y || a!.x >= b.x + b.width || a!.x + a!.width <= b.x).toBe(true);
+  await page.getByTestId('pick-runner').click();
+  await expect(prompt).toBeHidden();
+  await expect(gap).toBeVisible();
+});
+
 test('tracking: the panning demo is tracked on-device and Results shows measured splits and the speed curve', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('Load a demo clip').selectOption('pan100-60');

@@ -22,6 +22,9 @@ export interface PointMatch {
   y1: number;
   x2: number;
   y2: number;
+  /** Inverse covariance of (x2, y2), 1/px²: [xx, xy, yy]. A spot on a lane line is precise across the line and says
+   *  nothing along it. Unset = equally good in all directions. */
+  info?: readonly [number, number, number];
 }
 
 /** x' = a·x − b·y + tx, y' = b·x + a·y + ty (coordinates relative to the image centre). */
@@ -426,6 +429,56 @@ function dedupe(m: PointMatch[]): PointMatch[] {
   });
 }
 
+/** Gaussian elimination of a 6×7 system in place; null if singular. */
+function solve6(A: Float64Array[]): Float64Array | null {
+  for (let i = 0; i < 6; i++) {
+    if (!(A[i][i] > 1e-9)) return null;
+    for (let k = i + 1; k < 6; k++) {
+      const q = A[k][i] / A[i][i];
+      for (let j = i; j < 7; j++) A[k][j] -= q * A[i][j];
+    }
+  }
+  const v = new Float64Array(6);
+  for (let i = 5; i >= 0; i--) {
+    let t = A[i][6];
+    for (let j = i + 1; j < 6; j++) t -= A[i][j] * v[j];
+    v[i] = t / A[i][i];
+  }
+  return v;
+}
+
+/** Least squares of a small rotation + zoom in units of cx:
+ *  x'(1 + g·x + h·y) = a·x − b·y + tx,  y'(1 + g·x + h·y) = b·x + a·y + ty. Returns [a, b, tx, ty, g, h]. */
+function fitStretch(set: readonly PointMatch[], cx: number, cy: number): Float64Array | null {
+  const A = Array.from({ length: 6 }, () => new Float64Array(7));
+  const row = new Float64Array(7);
+  const add = () => {
+    for (let i = 0; i < 6; i++) for (let j = 0; j < 7; j++) A[i][j] += row[i] * row[j];
+  };
+  for (const p of set) {
+    const x = (p.x1 - cx) / cx;
+    const y = (p.y1 - cy) / cx;
+    const X = (p.x2 - cx) / cx;
+    const Y = (p.y2 - cy) / cx;
+    row.set([x, -y, 1, 0, -X * x, -X * y, X]);
+    add();
+    row.set([y, x, 0, 1, -Y * x, -Y * y, Y]);
+    add();
+  }
+  // A light pull of the stretch terms to zero, for points bunched in one place.
+  A[4][4] += 0.01;
+  A[5][5] += 0.01;
+  return solve6(A);
+}
+
+/** Distance of a match from such a motion, pixels. */
+function stretchError(v: Float64Array, p: PointMatch, cx: number, cy: number): number {
+  const x = (p.x1 - cx) / cx;
+  const y = (p.y1 - cy) / cx;
+  const w = 1 + v[4] * x + v[5] * y;
+  return Math.hypot((v[0] * x - v[1] * y + v[2]) / w - (p.x2 - cx) / cx, (v[1] * x + v[0] * y + v[3]) / w - (p.y2 - cy) / cx) * cx;
+}
+
 /**
  * Inliers of a small camera rotation + zoom, grown from a similarity's. Turning a camera stretches the picture
  * towards its edges (x' ≈ x + f·θ + x²·θ/f): on a phone lens in a fast pan that is several pixels, so a similarity
@@ -434,45 +487,10 @@ function dedupe(m: PointMatch[]): PointMatch[] {
 function growInliers(m: readonly PointMatch[], from: readonly PointMatch[], cx: number, cy: number, tolPx: number): PointMatch[] {
   let set: readonly PointMatch[] = from;
   for (let it = 0; it < 6 && set.length >= 12; it++) {
-    // x'(1 + g·x + h·y) = a·x − b·y + tx,  y'(1 + g·x + h·y) = b·x + a·y + ty, in units of cx.
-    const A = Array.from({ length: 6 }, () => new Float64Array(7));
-    const row = new Float64Array(7);
-    const add = () => {
-      for (let i = 0; i < 6; i++) for (let j = 0; j < 7; j++) A[i][j] += row[i] * row[j];
-    };
-    for (const p of set) {
-      const x = (p.x1 - cx) / cx;
-      const y = (p.y1 - cy) / cx;
-      const X = (p.x2 - cx) / cx;
-      const Y = (p.y2 - cy) / cx;
-      row.set([x, -y, 1, 0, -X * x, -X * y, X]);
-      add();
-      row.set([y, x, 0, 1, -Y * x, -Y * y, Y]);
-      add();
-    }
-    // A light pull of the stretch terms to zero, for points bunched in one place.
-    A[4][4] += 0.01;
-    A[5][5] += 0.01;
-    for (let i = 0; i < 6; i++) {
-      if (!(A[i][i] > 1e-9)) return [...from];
-      for (let k = i + 1; k < 6; k++) {
-        const q = A[k][i] / A[i][i];
-        for (let j = i; j < 7; j++) A[k][j] -= q * A[i][j];
-      }
-    }
-    const v = new Float64Array(6);
-    for (let i = 5; i >= 0; i--) {
-      let t = A[i][6];
-      for (let j = i + 1; j < 6; j++) t -= A[i][j] * v[j];
-      v[i] = t / A[i][i];
-    }
+    const v = fitStretch(set, cx, cy);
+    if (!v) return [...from];
     if (Math.abs(v[4]) > 0.15 || Math.abs(v[5]) > 0.15) return [...from];
-    const next = m.filter((p) => {
-      const x = (p.x1 - cx) / cx;
-      const y = (p.y1 - cy) / cx;
-      const w = 1 + v[4] * x + v[5] * y;
-      return Math.hypot((v[0] * x - v[1] * y + v[2]) / w - (p.x2 - cx) / cx, (v[1] * x + v[0] * y + v[3]) / w - (p.y2 - cy) / cx) * cx < tolPx;
-    });
+    const next = m.filter((p) => stretchError(v, p, cx, cy) < tolPx);
     const same = next.length === set.length;
     set = next;
     if (same) break;
@@ -623,6 +641,383 @@ export function estimateEgoMotion(a: Pyramid, b: Pyramid, opts: EgoOptions = {})
   // score bar in view, most corners rightly disagree with the background.
   const cells = new Set(matches.map((p) => Math.floor((8 * p.x1) / A.width) + 8 * Math.floor((5 * p.y1) / A.height)));
   return { ok: matches.length >= 14 && cells.size >= 5, matches, sim: r.sim, inlierRatio: ratio, tracked: m.length, residualPx: median(res), explained: explains(a, b, r.sim) };
+}
+
+/** Spots to measure the final motion at: corners, plus the strongest edges (lane lines, kerbs) of every cell. */
+export function findSites(im: GrayImage, corners: readonly { x: number; y: number }[], cols = 16, rows = 9, perCell = 3): { x: number; y: number }[] {
+  const { width: W, height: H, data: d } = im;
+  const cw = W / cols;
+  const ch = H / rows;
+  const b = WIN + 3;
+  const out = corners.filter((p) => p.x >= b && p.y >= b && p.x < W - b && p.y < H - b).map((p) => ({ x: p.x, y: p.y }));
+  const taken: { x: number; y: number }[][] = Array.from({ length: cols * rows }, () => []);
+  const cellOf = (x: number, y: number) => Math.min(rows - 1, Math.floor(y / ch)) * cols + Math.min(cols - 1, Math.floor(x / cw));
+  for (const p of out) taken[cellOf(p.x, p.y)].push(p);
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const near = taken[j * cols + i];
+      const found: { x: number; y: number; g: number }[] = [];
+      for (let y = Math.max(b, Math.ceil(j * ch)); y < Math.min(H - b, (j + 1) * ch); y += 2) {
+        for (let x = Math.max(b, Math.ceil(i * cw)); x < Math.min(W - b, (i + 1) * cw); x += 2) {
+          const o = y * W + x;
+          const gx = d[o + 1] - d[o - 1];
+          const gy = d[o + W] - d[o - W];
+          const g = gx * gx + gy * gy;
+          if (g > 144) found.push({ x, y, g });
+        }
+      }
+      found.sort((p, q) => q.g - p.g);
+      let n = 0;
+      for (const p of found) {
+        if (n >= perCell) break;
+        if (near.some((q) => (q.x - p.x) ** 2 + (q.y - p.y) ** 2 < 64)) continue;
+        near.push(p);
+        out.push({ x: p.x, y: p.y });
+        n++;
+      }
+    }
+  }
+  return out;
+}
+
+/** Pixel noise of compressed video (grey levels), how strongly neighbouring pixels share it, and how far a spot may
+ *  sit off the model for reasons other than noise (blur, compression, height above the track), pixels. */
+const NOISE = 2;
+const SHARED = 6;
+/** Squared gradient per pixel that says nothing: of plain noise, and as a share of the main edge in the patch. */
+const SHAM_FLAT = 0.5;
+const SHAM_EDGE = 0.03;
+const SITE_PX = 0.12;
+/** Pyramid level and the tolerance (as SITE_PX) of each round of the common fit, coarse to fine. */
+const STAGES: readonly (readonly [number, readonly number[]])[] = [
+  [1, [3, 2, 1.5, 1, 0.7]],
+  [0, [0.4, 0.25, SITE_PX, SITE_PX, SITE_PX, SITE_PX, SITE_PX, SITE_PX]],
+];
+/** Pull of the two stretch terms to zero. */
+const STRETCH_PULL = 25;
+
+/** A spot of the first picture, ready to be looked for in the second (one pyramid level). */
+interface Patch {
+  x: number;
+  y: number;
+  /** Brightness minus its mean, and its gradients. */
+  t: Float32Array;
+  gx: Float32Array;
+  gy: Float32Array;
+  xx: number;
+  xy: number;
+  yy: number;
+  eps: number;
+  /** Real gradient energy along and across the main direction (c², c·s). */
+  strong: number;
+  weak: number;
+  c2: number;
+  cs: number;
+  /** Variance of the brightness. */
+  contrast: number;
+}
+
+function preparePatches(im: GrayImage, sites: readonly { x: number; y: number }[], L: number): Patch[] {
+  const P = SIDE + 2;
+  const m = WIN + 2;
+  const out: Patch[] = [];
+  for (const { x, y } of sites) {
+    const px = x / (1 << L);
+    const py = y / (1 << L);
+    if (!(px >= m && py >= m && px < im.width - m - 1 && py < im.height - m - 1)) continue;
+    samplePatch(im, px, py, WIN + 1, patch);
+    const t = new Float32Array(AREA);
+    const gx = new Float32Array(AREA);
+    const gy = new Float32Array(AREA);
+    let xx = 0;
+    let xy = 0;
+    let yy = 0;
+    let mean = 0;
+    let sq = 0;
+    for (let j = 1, n = 0; j <= SIDE; j++) {
+      for (let c = 1; c <= SIDE; c++, n++) {
+        const i = j * P + c;
+        const g1 = 0.5 * (patch[i + 1] - patch[i - 1]);
+        const g2 = 0.5 * (patch[i + P] - patch[i - P]);
+        t[n] = patch[i];
+        gx[n] = g1;
+        gy[n] = g2;
+        xx += g1 * g1;
+        xy += g1 * g2;
+        yy += g2 * g2;
+        mean += patch[i];
+        sq += patch[i] * patch[i];
+      }
+    }
+    mean /= AREA;
+    for (let n = 0; n < AREA; n++) t[n] -= mean;
+    const trace = xx + yy;
+    if (trace / AREA < 2) continue;
+    // Noise and the jagged edge of a slanted line have gradients too. They would claim to know the motion along the
+    // line, and always vote for the current guess, so that much is taken off.
+    const root = Math.sqrt((xx - yy) ** 2 + 4 * xy * xy);
+    const big = 0.5 * (trace + root);
+    const sham = SHAM_FLAT * AREA + SHAM_EDGE * big;
+    out.push({
+      x,
+      y,
+      t,
+      gx,
+      gy,
+      xx,
+      xy,
+      yy,
+      eps: 0.01 * trace,
+      strong: Math.max(0, big - sham),
+      weak: Math.max(0, trace - big - sham),
+      c2: root > 0 ? 0.5 * (1 + (xx - yy) / root) : 0.5,
+      cs: root > 0 ? xy / root : 0,
+      contrast: Math.max(20, sq / AREA - mean * mean),
+    });
+  }
+  return out;
+}
+
+/** Binomial blur (1 2 1 both ways). */
+function soften(im: GrayImage): GrayImage {
+  const { width: W, height: H, data: d } = im;
+  const t = new Float32Array(W * H);
+  const out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const o = y * W;
+    t[o] = d[o];
+    t[o + W - 1] = d[o + W - 1];
+    for (let i = o + 1; i < o + W - 1; i++) t[i] = 0.25 * (d[i - 1] + d[i + 1]) + 0.5 * d[i];
+  }
+  out.set(t.subarray(0, W));
+  out.set(t.subarray((H - 1) * W), (H - 1) * W);
+  for (let i = W; i < (H - 1) * W; i++) out[i] = 0.25 * (t[i - W] + t[i + W]) + 0.5 * t[i];
+  return { width: W, height: H, data: out };
+}
+
+const softCopies = new WeakMap<Pyramid, Pyramid>();
+/** Lane lines are thinner than a pixel after downscaling: their jagged pattern does not move with the picture, and
+ *  interpolating it favours whole-pixel shifts. Two slightly blurred levels are free of that. */
+function softened(p: Pyramid): Pyramid {
+  let s = softCopies.get(p);
+  if (!s) {
+    const fine = soften(p.levels[0]);
+    s = { levels: [fine, soften(halve(fine))] };
+    softCopies.set(p, s);
+  }
+  return s;
+}
+
+/**
+ * Measures the motion between two frames once more, from all sites together, starting from matches that agree.
+ *
+ * Following each corner alone fails where a pan leaves only lane lines, blurred boards and runners: a patch on a line
+ * slides along it and stays wherever it was first looked for, which reads as evidence for the guess. Here every patch only
+ * says what it knows (its gradients weigh the directions) and one motion is fitted to the pixels of all of them.
+ * Runners and moving objects do not line up at the common motion and lose their weight.
+ */
+export function refineMatches(rawA: Pyramid, rawB: Pyramid, sites: readonly { x: number; y: number }[], from: readonly PointMatch[]): PointMatch[] {
+  const a = softened(rawA);
+  const b = softened(rawB);
+  const cx = a.levels[0].width / 2;
+  const cy = a.levels[0].height / 2;
+  const v = fitStretch(from, cx, cy);
+  if (!v) return [];
+  const row = new Float64Array(6);
+  const col = new Float64Array(6);
+
+  /** One round over all patches at the current motion: improves it, or (`out`) reports what every patch measured. */
+  const round = (L: number, list: readonly Patch[], sitePx: number, out?: PointMatch[]): number | null => {
+    const im = b.levels[L];
+    const s = 1 << L;
+    const m = WIN + 2;
+    const M = Array.from({ length: 6 }, () => new Float64Array(7));
+    let n = 0;
+    for (const p of list) {
+      const x = (p.x - cx) / cx;
+      const y = (p.y - cy) / cx;
+      const z = 1 + v[4] * x + v[5] * y;
+      const X = (v[0] * x - v[1] * y + v[2]) / z;
+      const Y = (v[1] * x + v[0] * y + v[3]) / z;
+      const qx = (cx + X * cx) / s;
+      const qy = (cy + Y * cx) / s;
+      if (!(qx >= m && qy >= m && qx < im.width - m - 1 && qy < im.height - m - 1)) continue;
+      samplePatch(im, qx, qy, WIN, warped);
+      let mb = 0;
+      for (let i = 0; i < AREA; i++) mb += warped[i];
+      mb /= AREA;
+      const { t, gx, gy, eps } = p;
+      let bx = 0;
+      let by = 0;
+      let e = 0;
+      for (let i = 0; i < AREA; i++) {
+        const r = t[i] - warped[i] + mb;
+        bx += r * gx[i];
+        by += r * gy[i];
+        e += r * r;
+      }
+      e /= AREA;
+      if (e > 0.5 * p.contrast) continue; // something else is here now
+      // Displacement still wanted by this patch (pixels), damped where it knows nothing, and its precision in the
+      // two main directions: gradients against pixel noise, plus a floor for everything else.
+      const det = (p.xx + eps) * (p.yy + eps) - p.xy * p.xy;
+      const dx = (s * ((p.yy + eps) * bx - p.xy * by)) / det;
+      const dy = (s * ((p.xx + eps) * by - p.xy * bx)) / det;
+      const q2 = SHARED * s * s * (NOISE * NOISE + e);
+      const i1 = p.strong / (q2 + sitePx * sitePx * p.strong);
+      const i2 = p.weak / (q2 + sitePx * sitePx * p.weak);
+      const ixx = i2 + (i1 - i2) * p.c2;
+      const ixy = (i1 - i2) * p.cs;
+      const iyy = i1 - (i1 - i2) * p.c2;
+      const chi = dx * dx * ixx + 2 * dx * dy * ixy + dy * dy * iyy;
+      if (out) {
+        if (chi <= 16) out.push({ x1: p.x, y1: p.y, x2: cx + X * cx + dx, y2: cy + Y * cx + dy, info: [ixx, ixy, iyy] });
+        continue;
+      }
+      n++;
+      const w = 1 / (1 + chi / 4) ** 2;
+      row.set([x / z, -y / z, 1 / z, 0, (-X * x) / z, (-X * y) / z]);
+      col.set([y / z, x / z, 0, 1 / z, (-Y * x) / z, (-Y * y) / z]);
+      for (let i = 0; i < 6; i++) {
+        const rx = w * (row[i] * ixx + col[i] * ixy);
+        const ry = w * (row[i] * ixy + col[i] * iyy);
+        for (let j = 0; j < 6; j++) M[i][j] += rx * row[j] + ry * col[j];
+        M[i][6] += (rx * dx + ry * dy) / cx;
+      }
+    }
+    if (out) return 0;
+    if (n < 12) return null;
+    // The stretch is small and only weakly visible; a light pull keeps it from running off.
+    for (const i of [4, 5]) {
+      M[i][i] += STRETCH_PULL;
+      M[i][6] -= STRETCH_PULL * v[i];
+    }
+    const d = solve6(M);
+    if (!d) return null;
+    let step = 0;
+    for (let i = 0; i < 6; i++) {
+      v[i] += d[i];
+      step = Math.max(step, Math.abs(d[i]) * cx);
+    }
+    return step;
+  };
+
+  const fine = preparePatches(a.levels[0], sites, 0);
+  // Tolerant first: the few boards and marks that show how far the camera turned along the lanes may start pixels off
+  // and must not be outvoted as outliers by the many lane lines, which fit any such turn.
+  for (const [L, tolerances] of STAGES) {
+    const list = L ? preparePatches(a.levels[L], sites, L) : fine;
+    for (const tolerance of tolerances) {
+      const step = round(L, list, tolerance);
+      if (step === null) return [];
+      if (tolerance === SITE_PX && step < 0.01) break;
+    }
+  }
+  const out: PointMatch[] = [];
+  round(0, fine, SITE_PX, out);
+  return out;
+}
+
+/**
+ * How much of what changed between two frames a motion accounts for, 0–1: every spot that no longer looks the same is
+ * compared with where the motion puts it. Spots that stayed the same (graphics, lane lines moving along themselves) have
+ * no say. Unlike `explains` it works on softened patches: thin bright lines are a grey level or a hundred off at the
+ * smallest shift.
+ */
+function accountsFor(rawA: Pyramid, rawB: Pyramid, sites: readonly { x: number; y: number }[], v: Float64Array): number {
+  const im = softened(rawB).levels[0];
+  const cx = im.width / 2;
+  const cy = im.height / 2;
+  const m = WIN + 1;
+  const differs = (p: Patch, x: number, y: number) => {
+    samplePatch(im, x, y, WIN, warped);
+    let mean = 0;
+    for (let i = 0; i < AREA; i++) mean += warped[i];
+    mean /= AREA;
+    let e = 0;
+    for (let i = 0; i < AREA; i++) e += (p.t[i] - warped[i] + mean) ** 2;
+    return e / AREA;
+  };
+  let sum = 0;
+  let n = 0;
+  for (const p of preparePatches(softened(rawA).levels[0], sites, 0)) {
+    const before = differs(p, p.x, p.y);
+    if (before < Math.max(4 * NOISE * NOISE, 0.1 * p.contrast)) continue;
+    const x = (p.x - cx) / cx;
+    const y = (p.y - cy) / cx;
+    const z = 1 + v[4] * x + v[5] * y;
+    const qx = cx + ((v[0] * x - v[1] * y + v[2]) / z) * cx;
+    const qy = cy + ((v[1] * x + v[0] * y + v[3]) / z) * cx;
+    if (!(qx >= m && qy >= m && qx < im.width - m - 1 && qy < im.height - m - 1)) continue;
+    n++;
+    sum += Math.max(0, 1 - (2 * differs(p, qx, qy)) / before);
+  }
+  return n ? sum / n : 0;
+}
+
+export interface SettledMotion {
+  sim: Similarity;
+  /** Points that agree with it, for the first stages of the camera solve. Empty when nothing could be measured. */
+  matches: PointMatch[];
+  /** The refined spots with their precision, for its last stage. */
+  fine: PointMatch[];
+}
+
+/**
+ * The final word on the motion between two frames: the first look (estimateEgoMotion, if it succeeded) refined.
+ *
+ * The first look follows corners one by one and may have settled on runners the camera follows, or on lane lines sliding
+ * along themselves. So with `moving` the refinement is also started from the motions given (the camera carrying on as
+ * before), and the result that accounts for most of what changed counts, with a mild preference for the usual motion of
+ * the last frames. Where too few corners agreed (blur, bare track), these are the only starts; each spot says how much
+ * it knows, so nothing is claimed along bare lane lines. `doubt`: the motions given are not confirmed by earlier frames.
+ * The matches returned always fit the refined motion: a solve that starts at one the refined spots all contradict would
+ * reject them as outliers and stop anywhere.
+ */
+export function settleMotion(a: Pyramid, b: Pyramid, sites: readonly { x: number; y: number }[], first: EgoMotion | null, others: readonly Similarity[], moving: boolean, tolPx: number, usual?: Similarity, doubt = false): SettledMotion {
+  const { width, height } = a.levels[0];
+  const cx = width / 2;
+  const cy = height / 2;
+  const tried: Similarity[] = [];
+  type Settled = SettledMotion & { v: Float64Array };
+  let best: Settled | null = null;
+  let bestScore: number | null = null;
+  let margin = 0;
+  const scoreOf = (v: Float64Array, sim: Similarity) => accountsFor(a, b, sites, v) * (doubt ? 1 : priorWeight(sim, usual && { sim: usual, sigmaPx: 0.03 * width }));
+  const attempt = (sim: Similarity, from: readonly PointMatch[]) => {
+    tried.push(sim);
+    const fine = refineMatches(a, b, sites, from);
+    const v = fine.length >= 12 ? fitStretch(fine, cx, cy) : null;
+    const refined = v && fitSimilarity(fine, cx, cy);
+    if (!v || !refined) return;
+    if (best) {
+      if (Math.hypot(refined.tx - best.sim.tx, refined.ty - best.sim.ty) < 0.5) return;
+      const score = scoreOf(v, refined);
+      if (score <= (bestScore ??= scoreOf(best.v, best.sim)) + margin) return;
+      bestScore = score;
+    }
+    const agree = first ? first.matches.filter((p) => stretchError(v, p, cx, cy) < tolPx) : [];
+    best = { sim: refined, matches: first && agree.length > 0.6 * first.matches.length ? agree : fine.map(({ x1, y1, x2, y2 }) => ({ x1, y1, x2, y2 })), fine, v };
+  };
+  const start = (s: Similarity) => {
+    if (tried.some((q) => Math.hypot(q.tx - s.tx, q.ty - s.ty) < 0.003 * width)) return;
+    attempt(s, sites.map((p) => {
+      const q = applySimilarity(s, p.x, p.y, cx, cy);
+      return { x1: p.x, y1: p.y, x2: q.x, y2: q.y };
+    }));
+  };
+  if (first) attempt(first.sim, first.matches);
+  if (moving || !first) for (const s of others) start(s);
+  // A false motion once believed (a fence looks the same one post further on) predicts itself again and again. So at the
+  // start, see whether the camera is slow or still instead. Only there, and only if clearly better: later on, runners the
+  // camera follows and lane lines speak for a still camera too.
+  if (moving && doubt && best) {
+    margin = 0.15;
+    start(IDENTITY);
+  }
+  // Nothing fits at all: the camera was jolted out of reach. Look a little further to all sides.
+  if (!best && others.length) for (const [i, j] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) start({ ...others[0], tx: others[0].tx + 0.017 * i * width, ty: others[0].ty + 0.017 * j * width });
+  return best ?? { sim: first?.sim ?? others[0] ?? IDENTITY, matches: first?.matches ?? [], fine: [] };
 }
 
 /** Distinct motions present between two frames: every sizeable group of agreeing corners, from several coarse guesses. */

@@ -1,25 +1,27 @@
-// What the tracking overlay may claim at a given moment. Pure.
+// What the overlay may claim at a given moment. Pure.
 
-import type { Box, TrackPoint } from '../engine/tracker';
+import { smoothstep } from './groundGhost';
 
 /** Longest pause between tracked points (real seconds) that still counts as following the runner. */
 export const MAX_SEEN_GAP_S = 0.15;
 
-/** Box at time t: the tracked one, or one between two close neighbours. Null when the runner was not seen. */
-export function boxAt(points: readonly TrackPoint[], t: number, maxGapS: number): Box | null {
-  let a: TrackPoint | null = null;
-  let b: TrackPoint | null = null;
-  for (const p of points) {
-    if (p.t <= t + 1e-6) a = p;
-    if (p.t >= t - 1e-6) {
-      b = p;
-      break;
-    }
-  }
-  if (!a || !b || b.t - a.t > maxGapS) return null;
-  const k = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
-  const mix = (u: number, v: number) => u + (v - u) * k;
-  return { x: mix(a.box.x, b.box.x), y: mix(a.box.y, b.box.y), w: mix(a.box.w, b.box.w), h: mix(a.box.h, b.box.h) };
+/**
+ * How visible the ghost is at video time t, when it can only be placed between from and to (where the camera's motion
+ * is known): it fades in and out there instead of popping up. Fully visible between the marks (start, finish), and
+ * right up to an end of the clip.
+ */
+export function rangeOpacity(t: number, range: { from: number; to: number }, marks: { start: number; finish: number }, clip: { from: number; to: number }, fadeS: number): number {
+  if (t < range.from - 1e-6 || t > range.to + 1e-6) return 0;
+  const lead = Math.min(fadeS, marks.start - range.from);
+  const tail = Math.min(fadeS, range.to - marks.finish);
+  const up = range.from <= clip.from + 1e-6 || lead < 1e-6 ? 1 : smoothstep(0, lead, t - range.from);
+  const down = range.to >= clip.to - 1e-6 || tail < 1e-6 ? 1 : smoothstep(0, tail, range.to - t);
+  return up * down;
+}
+
+/** The tracked points around time t, each where its spot on the track is in the picture shown at t. */
+export function trailAt(samples: readonly { t: number; x: number; y: number; manual: boolean }[], t: number, spanS: number, carry: (p: { x: number; y: number; t: number }) => { x: number; y: number }): { x: number; y: number; manual: boolean; opacity: number }[] {
+  return samples.filter((m) => Math.abs(m.t - t) < spanS).map((m) => ({ ...carry(m), manual: m.manual, opacity: 1 - smoothstep(0.5 * spanS, spanS, Math.abs(m.t - t)) }));
 }
 
 export interface TrackGap {

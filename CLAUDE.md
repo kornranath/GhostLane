@@ -26,10 +26,22 @@ src/
     cameraModel.ts pan-camera model, LM solver (+ per-clip posture factor, parameter covariance → distance σ),
                   s↔screen projection, 1D projective map, runner-relative fallback
     egoMotion.ts  background motion between two frames: corners → pyramidal LK → RANSAC similarity; masks on-screen
-                  graphics, does not lock onto followed runners; bootstrapMotion for a clip that starts mid-pan
-    cameraPath.ts whole-clip bundle adjustment: rotation + focal length per frame, one radial lens term k1
+                  graphics, does not lock onto followed runners; bootstrapMotion for a clip that starts mid-pan;
+                  refineMatches measures neighbouring frames once more from all patches together (each knows only the
+                  directions it has detail in) on slightly blurred copies: thin lane lines alias after downscaling and
+                  made the path slip up to 7 px along the lanes. The path is judged against such a measurement, never by
+                  following corners one by one: a corner on a lane line stays where it is looked for and reports no slip.
+                  settleMotion has the last word on a pair of frames: refined from the first look and, on a moving camera, from
+                  the motion carrying on as before. A pair with too few corners is measured too: left out, it let the solve invent a
+                  2 % zoom step. Dim pictures are stretched first (contrastGain in trackingPipeline)
+    cameraPath.ts whole-clip bundle adjustment: rotation + focal length per frame, one radial lens term k1; the last
+                  stage uses the refined matches with their own precision
     trackCamera.ts 3D camera on the track (s along, y sideways, z up) from tapped line segments + the runner's
-                  straight lane; project / groundAt / distanceOf / sigmaS; poseAt
+                  straight lane; project / groundAt / distanceOf / sigmaS; poseAt. Then recognises the painted lanes among the
+                  stripes and refits on them: bodies tell the ground's height only to ~10 cm, which is ~30 cm sideways. Lanes
+                  are 1.22 m or 1.067 m (42 in) wide; which line is whose is settled by all runners together (laneCost). When
+                  two answers are nearly as good the lines are not used at all (laneWidthM null)
+    laneLines.ts  thin bright lines in a grey frame, one frame in 0.3 s (kept in TrackingData.stripes)
     motion.ts     older block-matching pan estimate (GrayImage, toGray; the 1D fallback path)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
     pack.ts       follows EVERYBODY who runs, all at once (panning and still cameras). With the camera path every viewing
@@ -44,13 +56,15 @@ src/
     follower.ts   (fallback when the camera path fails, and for the demo) follows one runner: robust motion fit in background-stabilised coordinates, position + colour +
                   size + lane; tracker.ts wraps it for offline association
     laneGuide.ts  the runner's lane as a plane through the camera: rejects neighbours in the same kit
-    sampling.ts   adaptive frame plan (≈18 Hz real time; every frame ±0.25 s around start/finish/anchors; 1 s margins)
+    sampling.ts   adaptive frame plan (30 Hz real time as called by the pipeline; every frame ±0.25 s around start/finish/anchors; 1 s margins)
+    steadyTrack.ts the chosen runner's box and torso as drawn: smoothed from both sides in time, in directions fixed to the
+                  ground; fades into gaps. Measurement does not use it
     keyframes.ts  tracked points + coach edits (manual / deleted) → PCHIP torso series
     colour.ts     kit colour signature from RGBA pixels
     trackingPipeline.ts two passes: camera over the whole range in time order, then the whole pack outwards from the tap
                   (~15 Hz mid-race; every frame in the first second, the last 0.8 s and around the tap) → TrackingData (poses, k1, points of the
                   chosen runner, `pack` = everybody). trackAt picks the tapped one; another runner of the same clip
-                  needs no new tracking. First-movement suggestion
+                  needs no new tracking, unless the slow-motion or camera answer has changed (`sameAnswers`). First-movement suggestion
     measure.ts    TrackingData + lines + marks → distance map (projective / camera tripod / camera pan / runner-relative),
                   events, curve, splits, confidence
   vision/       vision.worker.ts (MediaPipe ObjectDetector + PoseLandmarker, GPU→CPU, tiles, per-person pose crops,
@@ -58,7 +72,10 @@ src/
                 machines), providers (video via worker; synthetic demo), protocol
   sources/      FrameSource interface; mp4Pts (incremental mp4box read; fragmented MP4 read directly from moof/trun); VideoFileSource (PTS table, rVFC
                 offset check, observed-timing fallback, cannotShow); syntheticScene (pure geometry + ground truth);
-                syntheticRender (DOM-free canvas drawing, also used in Node tests via @napi-rs/canvas);
+                syntheticRender (DOM-free canvas drawing, also used in Node tests via @napi-rs/canvas): renderSyntheticFrame is
+                the reference picture (tests, demo tracking), SyntheticPainter the same one fast enough to play (still
+                background painted once; panning crowd by syntheticCrowd, pixel by pixel). Change one, change both:
+                tests/engine/syntheticPlayback.test.ts compares them;
                 syntheticDetections (true boxes + detector-like noise); SyntheticSource (virtual clock).
                 Demo fingerprints carry DEMO_SCENE_VERSION.
   storage/      IndexedDB via idb: schema v2 (v2 adds `tracks`: per-clip tracking cache), migrations,
@@ -97,6 +114,8 @@ tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied foo
 
 - `t = 0`: first visible movement (blocks/standing, UI says "timed from first movement") or torso
   crossing the fly line (flying). Finish: torso crossing.
+- Frame → race time goes through App's `realTimeAt` only: a tracked run counts from its measured start (`t0VideoS`: half a
+  frame before the marked one, or the fly-line crossing), an untracked one from the marked frame.
 - Total-time uncertainty = RSS of the start and finish mark uncertainties: `√(σs² + σf²)`, each σ = one
   capture-frame interval. Displayed decimals = the decimal place of the uncertainty's first significant
   digit, max 3 (e.g. ±0.047 → `10.47 ±0.05`).
@@ -116,14 +135,37 @@ The picture and everything drawn on it must come from the same frame. A `<video>
 React state one or more refreshes later, so an overlay drawn from state trembles against a panning picture. VideoStage
 therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoFrame: carries its own timestamp) and calls
 `overlayAt(thatFrame)`. Never position anything on the picture from the React `frame` state.
+- Everything drawn is a pure function of the frame, smoothed over time beforehand, never from draw to draw: scrubbing
+  back shows what playing showed. Raw detector boxes tremble by tens of pixels, so playback draws `steadyTrack`; editing
+  shows the points themselves.
+- Ghosts and live gaps use `steadyCurve` (engine/ghost.ts): a tracked record's distances carry box noise, and a ghost
+  that follows them surges between 7 and 14 m/s. Records, splits and results keep the measured curve.
+- Things that come and go fade: the mark hands over to the edge arrow (`leaving`), the ghost at the ends of the
+  measured range (`rangeOpacity`), the torso mark at gaps (`seen`) and the box away from detections (`boxSeen`: a coach's
+  keyframe has no box). The live gap changes 5 times a second (`gapMoment`, at most 0.1 s from the frame shown, exact at
+  the finish and unchanged after it).
+- Browsers put canvas text on whole pixels: labels that move are drawn as small pictures (`drawSprite`).
 - Mid-seek there is no picture to copy (`readyState` 1) although the frame callback has already announced the new frame.
   `grab()` then returns null, the old picture and its overlay stay, and the `seeked` event triggers the redraw.
 - Everything App derives must keep its identity between frames. `useSquad` once returned a new object per render, which
   solved the camera and the speed curve again on every frame (27 instead of 120 refreshes a second).
+- `requestVideoFrameCallback` announces a frame at random one refresh early or exactly when due (`expectedDisplayTime`). Drawing on the
+  announcement gave 3, 4 or 5 refreshes per frame where the bare `<video>` has 4 every time. VideoFileSource keeps the picture and shows it
+  on the refresh it is due; `currentFrame()` and `onFrame` follow the picture shown, which on a busy page can be one later than announced.
+- During playback App follows only ~10 times a second, as a transition; `LiveFrame` runs the clock and the scrubber. Whatever stores a
+  frame (marks, taps) must use `frameNow()`, not the `frame` state.
+- Smoothness is judged from pixels, not from numbers inside the app: they were fine three times while the ghost still
+  jumped. Record the playing page, find the ghost in the pictures, compare with the ground. Also look WHERE things are:
+  a mark can glide very smoothly to the wrong runner. When testing the camera path, include copies of a clip with
+  invisible noise: a path that is right by luck shows there.
 - Frames Chrome cannot show (`cannotShow`) appear as the next one; the overlay is then drawn for that next one, as it should.
 
 ## Known modelling gaps
 
+- **Lane not recognised:** when two readings of the lanes are within 2σ (`LANE_CLEAR`) the ghost stands on the foot-based ground,
+  up to 0.9 m to the side of its runner. A foot reading trusted less (`FOOT_Z_SIGMA_M` 0.1) halves that but costs up to 0.16 s in the splits.
+- **First second:** the ghost can be 0.3–0.6 m off a runner who is hard to see in the blocks.
+- **Results take about 1 s** (two full camera solves) after tracking, moving a line or a mark; the page stands still meanwhile.
 - **Runners who cannot be told apart:** a tap on someone hidden behind a neighbour can pick the neighbour; same-kit
   runners bunched at the finish, and runners still in the blocks, are often not found at all (gap or "nobody").
 
@@ -214,19 +256,23 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 21. **All runners are followed, not one** (§4.2 describes associating detections with the seeded runner). Following one
    person jumps to a neighbour whenever two overlap: whoever is easier to see wins. Explained together, a neighbour's
    detection belongs to the neighbour. Where a runner is hidden the track has a gap (interpolated), never a guess.
+22. **Painted lanes are recognised in the picture** and place the runner sideways (not in the brief). Lanes may be 1.22 m or 1.067 m wide.
+23. **A finish mark that contradicts the track is reported** (`finishMarkShortM`): the solve without the sprint prior is asked, because
+   the prior bends the camera until a wrong mark fits. It stays quiet within 1 m or 2σ.
 
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
 | Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner, 5–6 moments |
 |---|---|---|---|---|---|
-| Broadcast 100 m, 25 fps | 0.80–0.82 (**target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.07 s of the official laser splits | 1 of 40 on somebody else, 1 on nobody |
-| Stand video 100 m, 29.97 fps | 0.91–0.95 | 10.82 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference | 1 of 38 on somebody else |
+| Broadcast 100 m, 25 fps | 0.79 (0.79–0.85 across versions; **target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.10 s of the official laser splits (0.07 s from fresh tracking) | 1 of 40 on somebody else, 1 on nobody (3 wrong in an earlier version) |
+| Stand video 100 m, 29.97 fps | 0.95 | 10.83 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference | 1 of 38 on somebody else |
 
 Coverage is the share of analysed frames with a reading. The broadcast clip misses its target, and the footage test fails on it:
 the detector does not recognise a crouched, blurred runner in the first 0.7 s, where every frame is analysed; a tighter
 search window found only a few more. The gaps are interpolated.
 
-Both clips were used during development, so this is not a blind test. Detections vary slightly between runs (GPU).
+Both clips were used during development, so this is not a blind test. Detections vary slightly between runs (GPU), and with
+tiny changes of the camera path, which moves the search windows: settleMotion cost the broadcast clip 6% of all readings.
 
 ## Testing notes
 

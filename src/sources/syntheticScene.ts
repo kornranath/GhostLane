@@ -172,18 +172,34 @@ export class SyntheticScene {
     return { f: c.f, cx: c.width / 2, L: c.L, s0: c.s0, theta0: this.headingAt(0).theta, k: 1, dir: c.dir };
   }
 
+  /** True when every frame shows the same background (tripod). */
+  get cameraStill(): boolean {
+    return this.cfg.variant === 'tripod60';
+  }
+
   /** Project a world point (track distance s, perpendicular distance w, height Z) at video time tv. */
   project(s: number, w: number, Z: number, tv: number): ProjectedPoint {
+    return this.projector(tv)(s, w, Z);
+  }
+
+  /** The projection at video time tv, for many points: finding out where the camera points is the costly part. */
+  projector(tv: number): (s: number, w: number, Z: number) => ProjectedPoint {
     const c = this.cfg;
     const { theta, pitch } = this.headingAt(tv);
-    const u = c.dir * (s - c.s0);
-    const xc = u * Math.cos(theta) - w * Math.sin(theta);
-    const zc0 = u * Math.sin(theta) + w * Math.cos(theta);
-    const yc0 = c.cameraHeightM - Z; // down is +y
-    // Pitch (camera tilted down by `pitch`): rotate about the camera x axis.
-    const yc = yc0 * Math.cos(pitch) - zc0 * Math.sin(pitch);
-    const zc = yc0 * Math.sin(pitch) + zc0 * Math.cos(pitch);
-    return { x: c.width / 2 + (c.f * xc) / zc, y: c.height / 2 + (c.f * yc) / zc, z: zc };
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+    return (s, w, Z) => {
+      const u = c.dir * (s - c.s0);
+      const xc = u * ct - w * st;
+      const zc0 = u * st + w * ct;
+      const yc0 = c.cameraHeightM - Z; // down is +y
+      // Pitch (camera tilted down by `pitch`): rotate about the camera x axis.
+      const yc = yc0 * cp - zc0 * sp;
+      const zc = yc0 * sp + zc0 * cp;
+      return { x: c.width / 2 + (c.f * xc) / zc, y: c.height / 2 + (c.f * yc) / zc, z: zc };
+    };
   }
 
   /** Along-track distance of a runner at video time tv. */

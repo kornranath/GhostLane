@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Check, Trophy } from 'lucide-react';
 import type { AnalysisDraft, Athlete, Run } from '../types';
 import { eventLabel } from '../types';
@@ -24,7 +25,8 @@ interface Props {
   busy: boolean;
 }
 
-export function ResultsPanel({ draft, views, onSave, busy }: Props) {
+/** Memoised: nothing in it depends on the frame shown, and its charts are the largest thing on the page. */
+export const ResultsPanel = memo(function ResultsPanel({ draft, views, onSave, busy }: Props) {
   if (views.every((v) => !v.result)) {
     return (
       <div className="p-6 text-sm text-muted">
@@ -39,7 +41,7 @@ export function ResultsPanel({ draft, views, onSave, busy }: Props) {
       ))}
     </div>
   );
-}
+});
 
 function RunnerBlock({ draft, v, onSave, busy }: { draft: AnalysisDraft; v: RunnerResultView; onSave: Props['onSave']; busy: boolean }) {
   const r = v.result;

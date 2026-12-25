@@ -5,7 +5,11 @@ import type { VideoFingerprint } from '../types';
 import { frameIndexAtTime } from '../engine/timing';
 import type { FrameSource } from './FrameSource';
 import { SyntheticScene, demoFingerprint, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from './syntheticScene';
-import { renderSyntheticFrame } from './syntheticRender';
+import { SyntheticPainter } from './syntheticRender';
+
+/** Playback starts this far into a frame (real seconds). On the edge between two frames, the slightest jitter of the
+ *  refresh times would show one a refresh early and the next a refresh late. */
+const START_INSIDE_FRAME_S = 0.002;
 
 export class SyntheticSource implements FrameSource {
   readonly kind = 'synthetic' as const;
@@ -22,11 +26,11 @@ export class SyntheticSource implements FrameSource {
   readonly rotationDeg = 0;
 
   private ctx: CanvasRenderingContext2D;
+  private painter: SyntheticPainter;
   private frame = 0;
   private playing = false;
   private rate = 1;
   private videoTime = 0;
-  private lastTick = 0;
   private raf: number | null = null;
   private listeners = new Set<(f: number) => void>();
 
@@ -46,10 +50,9 @@ export class SyntheticSource implements FrameSource {
       durationS: this.durationS,
       headHash: `demo-${variant}-${fps}`,
     };
-    this.element = document.createElement('canvas');
-    this.element.width = c.width;
-    this.element.height = c.height;
+    this.element = this.newCanvas();
     this.ctx = this.element.getContext('2d')!;
+    this.painter = this.newPainter();
     this.render(0);
   }
 
@@ -73,14 +76,14 @@ export class SyntheticSource implements FrameSource {
     this.rate = rate;
     if (this.frame >= this.pts.length - 1) {
       this.frame = 0;
-      this.videoTime = 0;
     }
+    this.videoTime = this.pts[this.frame] + START_INSIDE_FRAME_S * rate;
     this.playing = true;
-    this.lastTick = performance.now();
+    let lastTick: number | null = null; // counted from refresh to refresh, starting with the first
     const tick = (now: number) => {
       if (!this.playing) return;
-      this.videoTime += ((now - this.lastTick) / 1000) * this.rate;
-      this.lastTick = now;
+      this.videoTime += ((now - (lastTick ?? now)) / 1000) * this.rate;
+      lastTick = now;
       const f = frameIndexAtTime(this.pts, this.videoTime);
       if (f !== this.frame) {
         this.frame = f;
@@ -122,7 +125,23 @@ export class SyntheticSource implements FrameSource {
     for (const l of this.listeners) l(this.frame);
   }
 
+  private newCanvas() {
+    const canvas = document.createElement('canvas');
+    canvas.width = this.width;
+    canvas.height = this.height;
+    // The browser may drop what a canvas holds (graphics driver restarted, tab long in the background).
+    canvas.addEventListener('contextrestored', () => {
+      this.painter = this.newPainter();
+      this.render(this.frame);
+    });
+    return canvas;
+  }
+
+  private newPainter() {
+    return new SyntheticPainter(this.scene, () => this.newCanvas().getContext('2d')!);
+  }
+
   private render(frame: number) {
-    renderSyntheticFrame(this.ctx, this.scene, frame);
+    this.painter.paint(this.ctx, frame);
   }
 }

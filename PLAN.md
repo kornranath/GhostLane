@@ -39,6 +39,8 @@ Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
       lane-aware runner following, 3D track camera, two-tap lines, pace-line ghost on panning clips
 - [x] Follow the whole pack instead of one runner (fixes tracks jumping to a neighbour); tap anybody, at any moment
 - [x] Picture and overlay drawn together from the same video frame (fixes the trembling ghost)
+- [x] Smooth ghost: steady curve and marks, camera path measured from all patches, painted lanes recognised, warning when the
+      finish mark contradicts the track
 - [x] **STOP: report** ← we are here (waiting for a test on your own clips and phone)
 
 M3 notes: results and limits on real footage are in CLAUDE.md. Tracking a 10 s race takes 1–3 minutes on a laptop

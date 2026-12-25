@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import type { FrameSource } from '../sources/FrameSource';
 import type { CalibrationLine } from '../types';
 import type { PaceLineGeometry } from '../render/paceLineGeometry';
-import { drawCalibration, drawEdgeArrow, drawLoupe, drawPaceLine, drawProjectedLines, drawSeed, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
+import { drawCalibration, drawGhost, drawLoupe, drawPaceLine, drawProjectedLines, drawSeed, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
 import { placeGhost, type GroundCamera, type Rect } from '../render/groundGhost';
 import type { LineEnd, Placing, ProjectedLine } from '../state/lines';
 
@@ -173,9 +173,7 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
       ctx.rect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
       ctx.clip();
       for (const p of ov.paceLines) {
-        const g = placeGhost(ov.ground.camera, p.distanceM, ov.ground.t, p.heightM, shown, ov.ground.runnerS, 22 / v.k);
-        if (g.kind === 'mark') drawPaceLine(ctx, v, g.at, p, true);
-        else if (g.kind === 'edge') drawEdgeArrow(ctx, v, g, p);
+        drawGhost(ctx, v, placeGhost(ov.ground.camera, p.distanceM, ov.ground.t, p.heightM, shown, ov.ground.runnerS, 22 / v.k), p);
       }
       ctx.restore();
     }
@@ -187,7 +185,8 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
   const loupeRef = useRef(loupeAt);
   loupeRef.current = loupeAt;
 
-  // Redraw on every presented frame and whenever inputs change.
+  // Redraw on every presented frame and whenever inputs change. While playing, a redraw in between gets the same picture
+  // again (grab), never the next one ahead of its turn.
   useEffect(() => source.onFrame(draw), [source, draw]);
   useEffect(() => {
     const id = requestAnimationFrame(draw);

@@ -8,6 +8,7 @@
 // Event times: first movement = midpoint of the frame interval before the first moving frame (unbiased);
 // line crossings are sub-frame interpolated from the torso's mapped position.
 
+import { median } from './numeric';
 import type { CalibrationLine, ClipSetup, Confidence, CurvePoint, SprintModelParams } from '../types';
 import { fitProjective1D, runnerRelativeDistance, sFromScreenX, solveCamera, type AnchorObservation, type CameraParams, type CameraSolveResult, type HeightObservation } from './cameraModel';
 import { buildTorsoSeries, mergeKeyframes, rejectOutliers, type KeyframeEdits, type TorsoSample, type TorsoSeries } from './keyframes';
@@ -55,6 +56,8 @@ export interface MeasuredRun {
   finishSubFrame: boolean;
   /** Suggested finish frame: first frame after the measured crossing. */
   finishSuggestion: number | null;
+  /** How far short of the finish line the runner is seen at the marked finish frame, when the mark cannot be right. */
+  finishMarkShortM: number | null;
   curve: CurvePoint[];
   /** Raw mapped samples (t since start, d), for the chart. */
   samples: { t: number; d: number }[];
@@ -83,6 +86,15 @@ const lineX = (l: CalibrationLine) => (Number.isFinite(l.far.x) ? 0.5 * (l.near.
 const PRIOR_SHIFT_LIMIT_S = 0.03;
 
 export function measureRun(inp: MeasureInput): MeasuredRun | null {
+  const run = measureBoth(inp);
+  if (run?.finishMarkShortM) {
+    const m = run.finishMarkShortM;
+    run.warnings.unshift(`At the marked finish frame the runner is about ${Math.abs(m).toFixed(1)} m ${m > 0 ? 'before' : 'past'} the finish line. Check the finish mark: the time and the ghost depend on it.`);
+  }
+  return run;
+}
+
+function measureBoth(inp: MeasureInput): MeasuredRun | null {
   const run = measureOnce(inp);
   if (!run || run.mapping !== 'camera-pan' || !run.trackCamera || inp.sprintPrior === false || inp.setup.event.startType === 'flying') return run;
   const bare = measureOnce({ ...inp, sprintPrior: false });
@@ -94,6 +106,8 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
     }
   }
   run.priorShiftS = shift;
+  // The typical sprint shape bends the camera until a wrong mark fits; without it the mark stands out.
+  run.finishMarkShortM ??= bare?.finishMarkShortM ?? null;
   if (shift > PRIOR_SHIFT_LIMIT_S) {
     run.splitLabel = 'model est.';
     run.confidence = 'low';
@@ -226,6 +240,17 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   } else t0 = t0Guess;
   const cF = crossingTime(D, inp.finishFrame);
   const finishSubFrame = cF !== null && !!lineFor(D);
+  let finishMarkShortM: number | null = null;
+  if (cF === null && mapping !== 'runner-relative' && lineFor(D)) {
+    // Nobody seen crossing near the mark. If the runner is seen elsewhere at that moment, the mark is wrong, and the total
+    // time and the ghost with it.
+    const tn = vt(inp.finishFrame);
+    const near = merged.filter((s) => Math.abs(s.tc - tn) <= 0.2 * slow);
+    if (near.length >= 3) {
+      const short = D - median(near.map((s) => sOf(s.t)));
+      if (Math.abs(short) > Math.max(1, 2 * median(near.map((s) => sigmaS?.(s) ?? 0)))) finishMarkShortM = short;
+    }
+  }
   const tF = cF ?? frameMid(inp.finishFrame);
   const T = (tF - t0) / slow;
   if (!(T > 0)) return null;
@@ -320,6 +345,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     t0VideoS: t0,
     finishVideoS: tF,
     finishSubFrame,
+    finishMarkShortM,
     finishSuggestion: finishSuggestion !== null && finishSuggestion >= 0 ? finishSuggestion : null,
     curve,
     samples: raw,
@@ -385,16 +411,31 @@ function solveGround(inp: MeasureInput, merged: readonly TorsoSample[], series: 
     uprightAfterS: fromRest ? 1.5 : 0,
   };
   const { poses: _poses, ...rest } = input;
-  const key = JSON.stringify([rest, inp.f]);
+  const key = JSON.stringify([rest, inp.f, t0, tF]);
   let byKey = solved.get(tracking);
   if (!byKey) solved.set(tracking, (byKey = new Map()));
   let res = byKey.get(key);
   if (res === undefined) {
-    res = solveTrackCamera(input);
+    res = solveTrackCamera({ ...input, stripes: tracking.panStatus === 'pan' ? tracking.stripes : undefined, others: otherRunners(inp, merged, t0, tF) });
     if (byKey.size >= 8) byKey.delete(byKey.keys().next().value!);
     byKey.set(key, res);
   }
   return res;
+}
+
+/** Torso points of everybody else who was followed for a good part of the race, while upright. */
+function otherRunners(inp: MeasureInput, merged: readonly TorsoSample[], t0: number, tF: number): { t: number; x: number; y: number }[][] {
+  const from = inp.setup.event.startType === 'flying' ? t0 : t0 + 1.5 * inp.setup.slowMoFactor;
+  const own = new Map(merged.map((s) => [s.frame, s]));
+  return inp.tracking.pack
+    .map((k) => k.filter((p) => p.t >= from && p.t <= tF))
+    .filter((k) => k.length >= 8 && k[k.length - 1].t - k[0].t > (tF - from) / 3)
+    .filter((k) => {
+      const together = k.filter((p) => own.has(p.frame));
+      const same = together.filter((p) => Math.hypot(p.torso.x - own.get(p.frame)!.x, p.torso.y - own.get(p.frame)!.y) < 0.02 * p.box.h);
+      return 2 * same.length < Math.max(1, together.length);
+    })
+    .map((k) => k.map((p) => ({ t: p.t, x: p.torso.x, y: p.torso.y })));
 }
 
 function estimateFrameAt(seen: readonly { t: number; d: number }[], d: number, pts: readonly number[]): number | null {

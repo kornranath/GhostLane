@@ -8,6 +8,8 @@ type Pt = { x: number; y: number };
 export interface GroundCamera {
   project(s: number, y: number, z: number, t: number): Pt | null;
   groundAt(x: number, y: number, t: number): { s: number; y: number } | null;
+  /** See TrackCamera.toward. Without it, the direction to a ghost behind the camera is walked from the runner. */
+  toward?(s: number, y: number, z: number, t: number): { x: number; y: number; z: number };
 }
 
 export const HALF_LANE_M = 0.61;
@@ -26,7 +28,33 @@ export interface Rect {
   y1: number;
 }
 
-export type GhostPlacement = { kind: 'mark'; at: LaneMark } | { kind: 'edge'; x: number; y: number; angle: number } | { kind: 'none' };
+/** x kept between lo and hi, slowing down over the last r before them instead of stopping dead. */
+export function softClamp(x: number, lo: number, hi: number, r: number): number {
+  if (hi - lo < 2 * r) return Math.max(lo, Math.min(hi, x));
+  const above = (v: number) => (v >= r ? v : v <= -r ? 0 : (v + r) ** 2 / (4 * r));
+  return x < (lo + hi) / 2 ? lo + above(x - lo) : hi - above(hi - x);
+}
+
+export interface EdgeArrow {
+  x: number;
+  y: number;
+  angle: number;
+}
+
+/**
+ * Where the ghost is drawn. `leaving` goes from 0 to 1 while the last bit of the ghost slides out of the picture: the
+ * mark's label fades out and the arrow fades in by that much, so neither ever pops up. The mark itself needs no
+ * fading: the edge of the picture cuts it off.
+ */
+export type GhostPlacement =
+  | { kind: 'mark'; at: LaneMark; leaving: number; edge: EdgeArrow | null }
+  | ({ kind: 'edge'; at: LaneMark | null } & EdgeArrow)
+  | { kind: 'none' };
+
+export const smoothstep = (a: number, b: number, x: number): number => {
+  const u = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return u * u * (3 - 2 * u);
+};
 
 export function laneMarkAt(cam: GroundCamera, s: number, t: number): LaneMark | null {
   const near = cam.project(s, -HALF_LANE_M, 0, t);
@@ -37,7 +65,8 @@ export function laneMarkAt(cam: GroundCamera, s: number, t: number): LaneMark | 
   return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y) };
 }
 
-const inside = (p: Pt, r: Rect) => p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1;
+/** How far a point is inside a rectangle, pixels (negative: outside). */
+const depthIn = (p: Pt, r: Rect) => Math.min(p.x - r.x0, r.x1 - p.x, p.y - r.y0, r.y1 - p.y);
 
 /**
  * @param shown  the part of the video on screen (video pixels)
@@ -47,18 +76,33 @@ const inside = (p: Pt, r: Rect) => p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && 
  */
 export function placeGhost(cam: GroundCamera, s: number, t: number, heightM: number, shown: Rect, refS: number | null, inset: number): GhostPlacement {
   const at = laneMarkAt(cam, s, t);
-  if (at) {
-    const top = { x: at.base.x, y: at.base.y - heightM * at.pxPerM };
-    if ([at.base, at.near, at.far, top].some((p) => inside(p, shown))) return { kind: 'mark', at };
+  if (!at) {
+    const edge = edgeArrow(cam, null, s, t, shown, refS, inset);
+    return edge ? { kind: 'edge', at, ...edge } : { kind: 'none' };
   }
+  const top = { x: at.base.x, y: at.base.y - heightM * at.pxPerM };
+  const seen = Math.max(...[at.base, at.near, at.far, top].map((p) => depthIn(p, shown)));
+  const leaving = 1 - smoothstep(0, 2.5 * inset, seen);
+  const edge = leaving > 0 ? edgeArrow(cam, at, s, t, shown, refS, inset) : null;
+  if (seen >= 0) return { kind: 'mark', at, leaving, edge };
+  return edge ? { kind: 'edge', at, ...edge } : { kind: 'none' };
+}
+
+/** Arrow just inside the picture, on the line from its middle towards the ghost. */
+function edgeArrow(cam: GroundCamera, at: LaneMark | null, s: number, t: number, shown: Rect, refS: number | null, inset: number): EdgeArrow | null {
   const c = { x: (shown.x0 + shown.x1) / 2, y: (shown.y0 + shown.y1) / 2 };
   let dx: number;
   let dy: number;
   if (at) {
     dx = at.base.x - c.x;
     dy = at.base.y - c.y;
+  } else if (cam.toward) {
+    // Beside or behind the camera: the way to turn. Joins the direction above as the ghost passes the camera.
+    const q = cam.toward(s, 0, 0, t);
+    dx = q.x;
+    dy = q.y;
   } else {
-    if (refS === null) return { kind: 'none' };
+    if (refS === null) return null;
     // Behind the camera: walk from the runner towards the ghost and keep the last direction seen.
     let prev: Pt | null = null;
     let last: Pt | null = null;
@@ -68,13 +112,13 @@ export function placeGhost(cam: GroundCamera, s: number, t: number, heightM: num
       prev = last;
       last = p;
     }
-    if (!prev || !last) return { kind: 'none' };
+    if (!prev || !last) return null;
     dx = last.x - prev.x;
     dy = last.y - prev.y;
   }
-  if (Math.hypot(dx, dy) < 1e-9) return { kind: 'none' };
+  if (Math.hypot(dx, dy) < 1e-9) return null;
   const hw = Math.max(1, (shown.x1 - shown.x0) / 2 - inset);
   const hh = Math.max(1, (shown.y1 - shown.y0) / 2 - inset);
   const k = Math.min(hw / Math.max(1e-9, Math.abs(dx)), hh / Math.max(1e-9, Math.abs(dy)));
-  return { kind: 'edge', x: c.x + dx * k, y: c.y + dy * k, angle: Math.atan2(dy, dx) };
+  return { x: c.x + dx * k, y: c.y + dy * k, angle: Math.atan2(dy, dx) };
 }

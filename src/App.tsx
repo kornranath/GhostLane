@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, FolderOpen, PanelRight, PlayCircle, Users, X } from 'lucide-react';
 import type { AnalysisDraft, CalibrationLine } from './types';
 import { eventLabel } from './types';
@@ -7,20 +7,21 @@ import { VideoFileSource } from './sources/VideoFileSource';
 import { SyntheticSource } from './sources/SyntheticSource';
 import type { SyntheticFps, SyntheticVariantId } from './sources/syntheticScene';
 import { getDraft, putRun, approvePR, saveDraft, uuid, hasDemoData, getTrack, putTrack, deleteTrack } from './storage/db';
-import { runTracking, RunnerNotFound, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
+import { backgroundWarp, runTracking, sameAnswers, RunnerNotFound, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
 import { buildTorsoSeries, mergeKeyframes } from './engine/keyframes';
+import { steadyTrack } from './engine/steadyTrack';
 import { focalFromHfov } from './engine/cameraModel';
 import { VisionClient } from './vision/visionClient';
 import { grayDownscaleFor, syntheticProvider, videoProvider } from './vision/providers';
 import { TrackPanel, type TrackProgress, type VisionStatus } from './components/TrackPanel';
 import { decimalsFor, detectSlowMo } from './engine/timing';
-import { gapAt, ghostStateAt, formatGapDistance, formatGapTime, type Gap } from './engine/ghost';
+import { gapAt, gapLabel, gapMoment, isLevel, ghostStateAt, formatGapDistance, formatGapTime, type Gap } from './engine/ghost';
 import { mpsToKmh, sampleCurve } from './engine/kinematics';
 import { modelV } from './engine/sprintModel';
 import { buildPaceLineGeometry } from './render/paceLineGeometry';
 import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, ghostFromRun, runnerDistanceAt } from './state/analysis';
 import { hasFar, lineShownOn, measurementLines, nextStep, placeLineTap, projectLines, type LineEnd, type Placing } from './state/lines';
-import { boxAt, MAX_SEEN_GAP_S, trackGaps } from './render/trackOverlay';
+import { rangeOpacity, trackGaps, trailAt } from './render/trackOverlay';
 import { regridDraft } from './state/regrid';
 import { trackFitsClip } from './storage/trackCache';
 import { isFragmentedMp4 } from './sources/mp4Pts';
@@ -28,6 +29,7 @@ import { ensureDemoDraft, seedDemoData } from './state/demo';
 import { useSquad } from './state/useSquad';
 import { VideoStage, type StageOverlay } from './components/VideoStage';
 import { Transport } from './components/Transport';
+import { LiveFrame } from './components/LiveFrame';
 import { AnalysePanel } from './components/AnalysePanel';
 import { GhostPanel, type GhostOption } from './components/GhostPanel';
 import { ResultsPanel, type RunnerResultView } from './components/ResultsPanel';
@@ -38,6 +40,8 @@ import { formatTimeWithUncertainty } from './engine/timing';
 
 type Tab = 'analyse' | 'ghosts' | 'results';
 const GHOST_COLOR = '#00E5FF';
+/** The tracked runner's box: never a ghost's colour, or the two read as one thing. */
+const RUNNER_COLOR = '#F3F6FC';
 
 const DEMOS: { id: string; variant: SyntheticVariantId; fps: SyntheticFps; label: string }[] = [
   { id: 'tripod60-60', variant: 'tripod60', fps: 60, label: 'Tripod 60 m · 60 fps' },
@@ -138,12 +142,24 @@ export default function App() {
 
   useEffect(() => {
     if (!source) return;
+    // While playing, the stage draws every frame by itself and LiveFrame runs the clock and the scrubber; the rest of
+    // the app follows about ten times a second, and lets go whenever a frame is due (startTransition). Stopped, the
+    // exact frame arrives at once.
+    let last = 0;
     const off = source.onFrame((f) => {
-      setFrame(f);
+      if (source.isPlaying()) {
+        const now = performance.now();
+        if (now - last < 95) return;
+        last = now;
+        startTransition(() => setFrame(f));
+      } else setFrame(f);
       setPlaying(source.isPlaying());
     });
     const el = source.element;
-    const sync = () => setPlaying(source.isPlaying());
+    const sync = () => {
+      setPlaying(source.isPlaying());
+      if (!source.isPlaying() && !seekState.current.busy) setFrame(source.currentFrame());
+    };
     el.addEventListener('pause', sync);
     el.addEventListener('play', sync);
     el.addEventListener('ended', sync);
@@ -220,7 +236,7 @@ export default function App() {
 
   // ---------------- Transport ----------------
 
-  const seekState = useRef<{ busy: boolean; pending: number | null }>({ busy: false, pending: null });
+  const seekState = useRef<{ busy: boolean; pending: number | null; target: number; then: (() => void) | null }>({ busy: false, pending: null, target: 0, then: null });
   const seek = useCallback(
     async (n: number) => {
       if (!source || abortRef.current) return; // tracking is stepping through the video itself
@@ -228,6 +244,8 @@ export default function App() {
       setFrame(clamped);
       const st = seekState.current;
       st.pending = clamped;
+      st.target = clamped;
+      st.then = null;
       if (st.busy) return;
       st.busy = true;
       try {
@@ -239,6 +257,9 @@ export default function App() {
       } finally {
         st.busy = false;
         setPlaying(false);
+        const { then } = seekState.current; // set by togglePlay meanwhile
+        st.then = null;
+        if (!abortRef.current) then?.();
       }
     },
     [source],
@@ -246,25 +267,48 @@ export default function App() {
 
   const togglePlay = useCallback(() => {
     if (!source || abortRef.current) return;
-    if (source.isPlaying()) source.pause();
-    else source.play(rate);
+    const st = seekState.current;
+    if (st.busy) {
+      // Playing now would be stopped by the seeks still to come: play from the frame asked for once it is there.
+      st.then = st.then ? null : () => {
+        source.play(rate);
+        setPlaying(source.isPlaying());
+      };
+      return;
+    }
+    if (source.isPlaying()) {
+      source.pause();
+      setFrame(source.currentFrame());
+    } else source.play(rate);
     setPlaying(source.isPlaying());
   }, [source, rate]);
 
-  const step = useCallback((delta: number) => void seek((source?.currentFrame() ?? frame) + delta), [seek, source, frame]);
+  // Keys come faster than the video can seek: count on from the frame asked for, not from the one still on screen.
+  const step = useCallback((delta: number) => void seek((seekState.current.busy ? seekState.current.target : source?.currentFrame() ?? frame) + delta), [seek, source, frame]);
 
   // ---------------- Marks ----------------
 
+  /** The frame on screen this very moment (during playback the `frame` state is up to a tenth of a second old). */
+  const frameNow = useCallback(() => (source?.isPlaying() ? source.currentFrame() : frame), [source, frame]);
   const patchActive = useCallback(
     (fn: (r: AnalysisDraft['runners'][number]) => AnalysisDraft['runners'][number]) =>
       updateDraft((d) => ({ ...d, step: d.step === 'setup' ? 'mark' : d.step, runners: d.runners.map((r, i) => (i === active ? { ...fn(r), savedRunId: undefined } : r)) })),
     [updateDraft, active],
   );
-  const markStart = useCallback(() => patchActive((r) => ({ ...r, startFrame: frame, suggested: false })), [patchActive, frame]);
-  const markFinish = useCallback(() => patchActive((r) => ({ ...r, finishFrame: frame, suggested: false })), [patchActive, frame]);
+  const markStart = useCallback(() => {
+    const startFrame = frameNow();
+    patchActive((r) => ({ ...r, startFrame, suggested: false }));
+  }, [patchActive, frameNow]);
+  const markFinish = useCallback(() => {
+    const finishFrame = frameNow();
+    patchActive((r) => ({ ...r, finishFrame, suggested: false }));
+  }, [patchActive, frameNow]);
   const addAnchor = useCallback(
-    (distanceM: number) => patchActive((r) => ({ ...r, anchors: [...r.anchors.filter((a) => a.distanceM !== distanceM), { distanceM, frame }].sort((a, b) => a.frame - b.frame) })),
-    [patchActive, frame],
+    (distanceM: number) => {
+      const frame = frameNow();
+      patchActive((r) => ({ ...r, anchors: [...r.anchors.filter((a) => a.distanceM !== distanceM), { distanceM, frame }].sort((a, b) => a.frame - b.frame) }));
+    },
+    [patchActive, frameNow],
   );
 
   // ---------------- Tracking ----------------
@@ -277,21 +321,24 @@ export default function App() {
 
   const onSeed = useCallback(
     (p: { x: number; y: number }) => {
+      const frame = frameNow();
       patchRunnerKeepSaved((r) => ({ ...r, seed: { frame, x: p.x, y: p.y } }));
       setSeeding(false);
       setTrackError(null);
     },
-    [patchRunnerKeepSaved, frame],
+    [patchRunnerKeepSaved, frameNow],
   );
 
   const onTorso = useCallback(
-    (p: { x: number; y: number }) =>
+    (p: { x: number; y: number }) => {
+      const frame = frameNow();
       patchRunnerKeepSaved((r) => ({
         ...r,
         keyframes: [...(r.keyframes ?? []).filter((k) => k.frame !== frame), { frame, x: p.x, y: p.y }].sort((a, b) => a.frame - b.frame),
         deletedFrames: (r.deletedFrames ?? []).filter((f) => f !== frame),
-      })),
-    [patchRunnerKeepSaved, frame],
+      }));
+    },
+    [patchRunnerKeepSaved, frameNow],
   );
 
   const ensureVision = useCallback(async (): Promise<VisionClient> => {
@@ -336,8 +383,11 @@ export default function App() {
         provider = vp;
       }
       setProgress({ done: 0, total: 1, label: 'Finding the runner you tapped…' });
-      // The camera moved the same way for everybody: reuse its path from any earlier tracking of this clip.
-      const withCamera = [r.id, ...Object.keys(tracks)].map((id) => tracks[id]).find((t) => t && t.poses.length > 0);
+      // The camera moved the same way for everybody, and the pack was followed as a whole: build on any earlier tracking
+      // of this clip made under the same answers.
+      const { slowMoFactor, cameraKind } = draft.setup;
+      const earlier = [r.id, ...Object.keys(tracks)].map((id) => tracks[id]).filter((t) => t && sameAnswers(t, { slowMo: slowMoFactor, cameraKind }));
+      const previous = earlier.find((t) => t.poses.length > 0) ?? earlier.find((t) => t.pack.length > 0) ?? null;
       const data = await runTracking({
         pts: source.pts,
         slowMo: draft.setup.slowMoFactor,
@@ -350,7 +400,7 @@ export default function App() {
         widthFull: source.width,
         heightFull: source.height,
         singleLook: synthetic,
-        previous: withCamera ?? tracks[r.id] ?? null,
+        previous,
         grayDownscale: grayDownscaleFor(source.width),
         cameraKind: draft.setup.cameraKind,
         startType: draft.setup.event.startType,
@@ -507,11 +557,16 @@ export default function App() {
   // Moving camera: only within the stretch where its motion was measured.
   const solved = geometry ? null : activeResult?.tracked?.trackCamera ?? null;
   const measured = activeTrack?.framesAnalysed;
+  // A tracked run's clock starts where its measurement does: between the last frame at rest and the marked one (or at the
+  // crossing of the fly line). Counted from the marked frame, a run's own ghost would trail it by half a frame.
+  const zeroS = source && activeRunner?.startFrame != null ? activeResult?.tracked?.t0VideoS ?? source.frameTime(activeRunner.startFrame) : null;
+  const realTimeAt = (f: number) => (source && setup && zeroS !== null ? (source.frameTime(f) - zeroS) / setup.slowMoFactor : null);
   /** Everything that depends on the moment shown. */
   const momentAt = (f: number) => {
     const inMeasuredRange = !!source && !!measured?.length && f >= measured[0] && f <= measured[measured.length - 1];
-    const tReal = source && setup && activeRunner?.startFrame != null ? (source.frameTime(f) - source.frameTime(activeRunner.startFrame)) / setup.slowMoFactor : null;
-    const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tReal, runnerDistanceAt(activeResult, setup, tReal)) : null;
+    const tReal = realTimeAt(f);
+    const tGap = tReal !== null && activeResult ? gapMoment(tReal, activeResult.totalTimeS) : 0;
+    const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tGap, runnerDistanceAt(activeResult, setup, tGap)) : null;
     return {
       videoT: source ? source.frameTime(f) : 0,
       inMeasuredRange,
@@ -519,16 +574,17 @@ export default function App() {
       tReal,
       ghostState: ghost && tReal !== null ? ghostStateAt(ghost, tReal) : null,
       gap,
-      gapColor: gap ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null,
+      gapColor: gap && !isLevel(gap) ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null,
       gapText: gap ? `${formatGapDistance(gap.distanceM)} · ${formatGapTime(gap.timeS)}` : null,
     };
   };
-  const { inMeasuredRange, tReal, ghostState, gap, gapColor, gapText } = momentAt(frame);
+  const { inMeasuredRange, tReal, gap, gapColor, gapText } = momentAt(frame);
 
   const ghostNotice = (() => {
     if (!draft) return null;
     if (!ghost) return ghostOptions.length ? 'No ghost selected.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first.`;
     if (activeRunner?.startFrame == null) return 'Mark the runner’s start so the ghost can sync to t = 0.';
+    if (pan && activeTrack?.cameraKind === 'tripod') return 'This clip was tracked as Tripod. Track the runner again in Analyse to measure how the camera moved.';
     if (!geometry && !still) {
       if (draft.setup.cameraAnswered === false) return 'Say in Analyse whether the camera stood still (Tripod) or followed the runner (Panning).';
       const bothEnds = (['start', 'finish'] as const).every((role) => draft.calibration.some((l) => l.role === role && hasFar(l)));
@@ -540,6 +596,7 @@ export default function App() {
       return null;
     }
     if (!geometry) return 'Place the start and finish lines below to draw the ghost on the video.';
+    if (activeTrack?.panStatus === 'pan') return 'This clip is set to Tripod, but the camera moves. The ghost will slide over the track. Choose Panning in Analyse.';
     if (!activeResult) return 'Mark the finish to see the live gap (model est.).';
     return null;
   })();
@@ -555,38 +612,67 @@ export default function App() {
     () => (source && merged && activeRunner?.startFrame != null && activeRunner.finishFrame != null && activeRunner.finishFrame > activeRunner.startFrame ? trackGaps(merged, activeRunner.startFrame, activeRunner.finishFrame, (n) => source.frameTime(n), slowMo) : []),
     [source, merged, activeRunner?.startFrame, activeRunner?.finishFrame, slowMo],
   );
+  // What moves on the picture is drawn from the steadied track; editing shows the points themselves.
+  const draftRunners = draft?.runners;
+  const steadied = useMemo(
+    () =>
+      (draftRunners ?? []).map((r) => {
+        const tr = tracks[r.id];
+        if (!source || !tr) return null;
+        return steadyTrack({ points: tr.points, edits: { manual: r.keyframes ?? [], deleted: r.deletedFrames ?? [] }, frameTime: (n) => source.frameTime(n), poses: tr.poses, k1: tr.k1, width: source.width, height: source.height, slowMo, unknownCamera: tr.panStatus !== 'tripod' });
+      }),
+    [source, draftRunners, tracks, slowMo],
+  );
   const trackDrawAt = (frame: number) => {
     if (!source || !draft) return null;
     const tv = source.frameTime(frame);
     const boxes = draft.runners.flatMap((r, i) => {
-      const deleted = r.deletedFrames ?? [];
-      const box = boxAt((tracks[r.id]?.points ?? []).filter((q) => !deleted.includes(q.frame)), tv, MAX_SEEN_GAP_S * draft.setup.slowMoFactor);
-      if (!box) return [];
+      const s = steadied[i]?.at(tv);
+      if (!s?.box) return [];
       const a = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
-      return [{ box, color: i === active ? '#00E5FF' : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
+      return [{ box: s.box, opacity: s.boxSeen, color: i === active ? RUNNER_COLOR : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
     });
     if (!merged || !activeRunner) return boxes.length ? { boxes, path: [], current: null, editable: false } : null;
     const manualHere = (activeRunner.keyframes ?? []).some((k) => k.frame === frame);
-    const guessed = gaps.some((g) => frame > g.from && frame < g.to);
-    const current = series && tv >= series.tMin && tv <= series.tMax ? { x: series.x(tv), y: series.y(tv), manual: manualHere, guessed } : null;
-    // On panning clips screen positions from other frames belong to other camera views: show neighbours only.
-    const near = draft.setup.cameraKind === 'pan' ? merged.filter((m) => Math.abs(m.t - tv) <= 0.25 * draft.setup.slowMoFactor) : merged;
-    return { boxes, path: near.map((m) => ({ x: m.x, y: m.y, manual: m.manual })), current, editable: editing };
+    const calm = steadied[active]?.at(tv);
+    const inTrack = series && tv >= series.tMin && tv <= series.tMax;
+    const exact = editing || manualHere;
+    const current = exact
+      ? inTrack && { x: series.x(tv), y: series.y(tv), manual: manualHere, seen: calm?.seen ?? 0, opacity: 1 }
+      : calm && { ...calm.torso, manual: false, seen: calm.seen, opacity: inTrack ? 1 : calm.seen };
+    // On panning clips screen positions from other frames belong to other camera views: show neighbours only, carried
+    // along with the ground.
+    // The points are for checking the tracking; beside a ghost they are only clutter.
+    const path = !editing && tab !== 'analyse'
+      ? []
+      : draft.setup.cameraKind === 'pan'
+        ? trailAt(merged, tv, 0.25 * slowMo, (m) => backgroundWarp(activeTrack?.poses ?? [], activeTrack?.k1 ?? 0, source.width / 2, source.height / 2, m.t, tv).map(m.x, m.y))
+        : merged.map((m) => ({ x: m.x, y: m.y, manual: m.manual, opacity: 1 }));
+    return { boxes, path, current: current || null, editable: editing };
   };
   const hasPointHere = !!activeRunner && (!!activeTrack?.points.some((p) => p.frame === frame && !(activeRunner.deletedFrames ?? []).includes(frame)) || (activeRunner.keyframes ?? []).some((k) => k.frame === frame));
-  const onDeleteHere = () =>
+  const onDeleteHere = () => {
+    const frame = frameNow();
     patchRunnerKeepSaved((r) => ({
       ...r,
       keyframes: (r.keyframes ?? []).filter((k) => k.frame !== frame),
       deletedFrames: activeTrack?.points.some((p) => p.frame === frame) ? [...new Set([...(r.deletedFrames ?? []), frame])] : r.deletedFrames,
     }));
+  };
 
   const editingLines = tab === 'ghosts' || placing !== null || (tab === 'analyse' && !!pan && !activeTrack);
   // On a panning clip a tapped line is only right on its own frame; elsewhere the solved camera places it.
   const NOWHERE = { x: NaN, y: NaN };
   const overlayAt = (frame: number): StageOverlay => {
-    const { videoT, camera, tReal, ghostState, gap, gapColor, gapText } = momentAt(frame);
-    const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null));
+    const { videoT, camera, tReal, ghostState, gap, gapColor } = momentAt(frame);
+    // From rest both stand on the line until t = 0: shown before it too, so that the label does not grow at the start.
+    const pill = gap ?? (ghost && activeResult && setup?.event.startType !== 'flying' ? { distanceM: 0, timeS: 0, runnerAhead: false } : null);
+    const label = pill && gapLabel(pill);
+    const fade =
+      camera && source && measured && activeRunner?.startFrame != null && activeRunner.finishFrame != null
+        ? rangeOpacity(videoT, { from: source.frameTime(measured[0]), to: source.frameTime(measured[measured.length - 1]) }, { start: source.frameTime(activeRunner.startFrame), finish: source.frameTime(activeRunner.finishFrame) }, { from: source.frameTime(0), to: source.frameTime(source.frameCount() - 1) }, 0.3 * slowMo)
+        : 1;
+    const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null, playing));
     return {
     geometry,
     paceLines:
@@ -596,11 +682,12 @@ export default function App() {
               distanceM: ghostState.d,
               color: ghost.color,
               label: ghost.label,
-              gapText: gapText ? `${gapText} est.` : null,
-              edgeText: gap ? `${formatGapDistance(gap.distanceM)} est.` : null,
+              gapText: label?.full ?? null,
+              edgeText: label?.short ?? null,
               gapColor,
-              opacity: ghostState.opacity * opacity,
+              opacity: ghostState.opacity * opacity * fade,
               heightM: ghost.heightM,
+              underHud: hud,
             },
           ]
         : [],
@@ -617,6 +704,7 @@ export default function App() {
               return f === null ? null : source.frameTime(f);
             },
             videoT,
+            source,
           )
         : [],
     placing,
@@ -629,7 +717,7 @@ export default function App() {
 
   const onPlace = (p: { x: number; y: number }) => {
     if (!draft || !source || !placing) return;
-    const r = placeLineTap(draft.calibration, placing, p, { pan: !!pan, frame, height: source.height });
+    const r = placeLineTap(draft.calibration, placing, p, { pan: !!pan, frame: frameNow(), height: source.height });
     updateDraft((d) => ({ ...d, calibration: r.lines }));
     setPlacing(r.next);
   };
@@ -637,6 +725,7 @@ export default function App() {
     if (!final) return setLineDrag({ line, end, p });
     if (lineDrag) {
       const d0 = lineDrag;
+      const frame = frameNow();
       updateDraft((d) => ({
         ...d,
         calibration: d.calibration.map((l, i) => (i === d0.line ? { ...l, [d0.end]: d0.p, ...(d0.end === 'far' ? { farPlaced: true } : {}), frame: l.frame ?? frame } : l)),
@@ -654,7 +743,7 @@ export default function App() {
     if (known !== undefined) return known;
     const t = activeResult?.curve.find((c) => c.d >= distanceM)?.t;
     if (t === undefined || r.startFrame === null) return null;
-    const tv = source.frameTime(r.startFrame) + t * setup.slowMoFactor;
+    const tv = (zeroS ?? source.frameTime(r.startFrame)) + t * setup.slowMoFactor;
     const f = source.pts.findIndex((x) => x >= tv);
     return f < 0 ? null : f;
   };
@@ -700,12 +789,12 @@ export default function App() {
 
   const formatFrame = useCallback((n: number) => (source ? `#${n} · ${source.frameTime(n).toFixed(3)}s` : `#${n}`), [source]);
   const clockDec = setup ? Math.min(2, decimalsFor(1 / setup.captureFps)) : 2;
-  const clock = (() => {
+  const clockAt = (tReal: number | null) => {
     if (tReal === null) return { text: '—', tag: 'MARK START' };
     if (tReal < 0) return { text: (0).toFixed(clockDec), tag: setup?.event.startType === 'flying' ? 'APPROACH' : 'SET' };
     if (activeResult && tReal >= activeResult.totalTimeS) return { text: activeResult.formatted.value, tag: 'FINISH' };
     return { text: tReal.toFixed(clockDec), tag: 'RUNNING' };
-  })();
+  };
   const liveSpeed =
     activeResult && tReal !== null && tReal >= 0 && tReal <= activeResult.totalTimeS && setup
       ? activeResult.method === 'tracked'
@@ -791,13 +880,22 @@ export default function App() {
               >
                 {hud && (
                   <>
-                    <div className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/65 px-2.5 py-1.5" data-testid="hud-clock">
-                      <div className="micro !text-[9.5px]">
-                        {eventLabel(draft.setup.event)} · {clock.tag}
-                      </div>
-                      <div className="num text-2xl font-semibold leading-tight">{clock.text}</div>
-                    </div>
-                    <div className="pointer-events-none absolute right-2 top-2 flex flex-col items-end gap-1">
+                    <LiveFrame source={source} frame={frame}>
+                      {(frame) => {
+                        const clock = clockAt(realTimeAt(frame));
+                        return (
+                          // One row on a phone: two cover a quarter of the picture, and the label on the ghost with it (ghostRig.ts: HUD_BOTTOM).
+                          <div className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/65 px-2.5 py-1.5 max-sm:flex max-sm:flex-row-reverse max-sm:items-baseline max-sm:gap-2 max-sm:py-1" data-testid="hud-clock">
+                            <div className="micro !text-[9.5px]">
+                              <span className="max-sm:hidden">{eventLabel(draft.setup.event)} · </span>
+                              {clock.tag}
+                            </div>
+                            <div className="num text-2xl font-semibold leading-tight">{clock.text}</div>
+                          </div>
+                        );
+                      }}
+                    </LiveFrame>
+                    <div className="pointer-events-none absolute inset-2 flex flex-col items-end gap-1">
                       {liveSpeed !== null && (
                         <div className="rounded-md bg-black/65 px-2.5 py-1 text-right">
                           <div className="micro !text-[9.5px]">speed · {activeResult?.method === 'tracked' ? (activeResult.tracked?.leansOnModel ? 'model est.' : activeResult.confidence === 'low' ? 'tracked est.' : 'tracked') : 'model est.'}</div>
@@ -806,8 +904,10 @@ export default function App() {
                           </div>
                         </div>
                       )}
-                      {ghost && gap && ghostState && ghostState.phase !== 'gone' && (
-                        <div className="num rounded-full border bg-black/70 px-3 py-1 text-xs" style={{ borderColor: gapColor ?? undefined }} data-testid="hud-gap">
+                      {ghost && gap && (
+                        // On a phone it moves to the bottom: at the top it covers the label on the ghost. The tapping prompts
+                        // need that place while they are shown. It outlasts the ghost, which is gone 2 s after its own finish.
+                        <div className={`num rounded-full border bg-black/70 px-3 py-1 text-xs max-sm:mt-auto ${seeding || placing ? 'max-sm:hidden' : ''}`} style={{ borderColor: gapColor ?? undefined }} data-testid="hud-gap">
                           <span className="text-ink">{ghost.label}</span>{' '}
                           <span style={{ color: gapColor ?? undefined }}>{gapText}</span> <span className="text-muted">est.</span>
                         </div>
@@ -831,22 +931,29 @@ export default function App() {
               </VideoStage>
               {loading && <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-sm">{loading}</div>}
             </div>
-            <Transport
-              frame={frame}
-              frameCount={source.frameCount()}
-              playing={playing}
-              rate={rate}
-              timeLabel={`frame ${frame + 1}/${source.frameCount()} · ${source.frameTime(frame).toFixed(3)} s${tReal !== null ? ` · t ${tReal >= 0 ? '+' : ''}${tReal.toFixed(clockDec)} s` : ''}`}
-              markers={markers}
-              tracked={merged?.length ? { from: activeRunner?.startFrame ?? merged[0].frame, to: activeRunner?.finishFrame ?? merged[merged.length - 1].frame, gaps } : null}
-              onTogglePlay={togglePlay}
-              onStep={step}
-              onSeek={(n) => void seek(n)}
-              onRate={(r) => {
-                setRate(r);
-                source.setRate(r);
+            <LiveFrame source={source} frame={frame}>
+              {(frame) => {
+                const tReal = realTimeAt(frame);
+                return (
+                  <Transport
+                    frame={frame}
+                    frameCount={source.frameCount()}
+                    playing={playing}
+                    rate={rate}
+                    timeLabel={`frame ${frame + 1}/${source.frameCount()} · ${source.frameTime(frame).toFixed(3)} s${tReal !== null ? ` · t ${tReal >= 0 ? '+' : ''}${tReal.toFixed(clockDec)} s` : ''}`}
+                    markers={markers}
+                    tracked={merged?.length ? { from: activeRunner?.startFrame ?? merged[0].frame, to: activeRunner?.finishFrame ?? merged[merged.length - 1].frame, gaps } : null}
+                    onTogglePlay={togglePlay}
+                    onStep={step}
+                    onSeek={(n) => void seek(n)}
+                    onRate={(r) => {
+                      setRate(r);
+                      source.setRate(r);
+                    }}
+                  />
+                );
               }}
-            />
+            </LiveFrame>
           </div>
           <aside className={`rail ${railOpen ? 'open' : ''}`} aria-label="Analysis panel">
             <button className="landscape-only micro min-h-11 items-center justify-end gap-1 border-b border-line px-4 !text-ink" onClick={() => setRailOpen(false)} aria-label="Close panel">
@@ -959,7 +1066,7 @@ export default function App() {
                   notice={ghostNotice}
                 />
               )}
-              {tab === 'results' && <ResultsPanel draft={draft} views={views} onSave={(i, a) => void onSave(i, a)} busy={busy} />}
+              {tab === 'results' && <ResultsPanel draft={draft} views={views} onSave={onSave} busy={busy} />}
             </div>
           </aside>
         </div>

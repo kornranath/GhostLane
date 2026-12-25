@@ -5,7 +5,7 @@ import { SCHEMA_VERSION } from '../types';
 import { computeSplits, runStats, splitDistances, type RunStats, type Split } from '../engine/kinematics';
 import { curveFromModel, fitSprintModel, modelD, solveTargetModel, tauFromHistory, DEFAULT_TAU_S } from '../engine/sprintModel';
 import { combineUncertainty, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from '../engine/timing';
-import type { Ghost } from '../engine/ghost';
+import { steadyCurve, type Ghost } from '../engine/ghost';
 import type { GroundCamera } from '../render/groundGhost';
 import { measureRun, type MappingKind } from '../engine/measure';
 import type { TrackingData } from '../engine/trackingPipeline';
@@ -28,6 +28,8 @@ export interface TrackedDetails {
   finishSubFrame: boolean;
   /** Solved moving camera, for drawing on the track. Holds functions: recomputed, never stored. */
   trackCamera: GroundCamera | null;
+  /** Where t = 0 lies in the video's time. */
+  t0VideoS: number;
 }
 
 export interface RunnerResult {
@@ -191,6 +193,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
       finishSuggestion: m.finishSuggestion,
       finishSubFrame: m.finishSubFrame,
       trackCamera: m.trackCamera,
+      t0VideoS: m.t0VideoS,
       leansOnModel: m.splitLabel === 'model est.',
     },
   };
@@ -256,7 +259,7 @@ export function ghostFromRun(run: Run, athlete: Athlete | undefined, color: stri
     id,
     label,
     color,
-    curve: run.curve,
+    curve: steadyCurve(run.curve, run.event.distanceM),
     distanceM: run.event.distanceM,
     finishTimeS: run.totalTimeS,
     startType: run.event.startType,
@@ -264,10 +267,19 @@ export function ghostFromRun(run: Run, athlete: Athlete | undefined, color: stri
   };
 }
 
-/** Runner's estimated distance at real time t since start, from the result model (M2: "model est."). */
+const steady = new WeakMap<CurvePoint[], CurvePoint[]>();
+/** The measured curve the way ghosts are drawn: a gap between two runs must not shiver because one of them does. */
+function steadyOf(result: RunnerResult, distanceM: number): CurvePoint[] {
+  let c = steady.get(result.curve);
+  if (!c) steady.set(result.curve, (c = steadyCurve(result.curve, distanceM)));
+  return c;
+}
+
+/** Runner's estimated distance at real time t since start (M2: "model est."). It is D at the finish: a model fitted to
+ *  anchors misses the line by a few centimetres, and the live gap would then end on another time than the results. */
 export function runnerDistanceAt(result: RunnerResult, setup: ClipSetup, t: number): number {
   if (t <= 0) return setup.event.startType === 'flying' ? modelD(result.model, 'flying', t) : 0;
-  if (t <= result.totalTimeS) return result.method === 'tracked' ? sampleCurve(result.curve, t).d : modelD(result.model, setup.event.startType, t);
+  if (t <= result.totalTimeS) return sampleCurve(steadyOf(result, setup.event.distanceM), t).d;
   // After the finish, continue at the finish speed (only used for gap display shortly after).
   const vEnd = result.curve[result.curve.length - 1].v;
   return setup.event.distanceM + vEnd * (t - result.totalTimeS);

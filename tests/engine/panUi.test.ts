@@ -2,7 +2,7 @@
 // and the tracking cache version check.
 import { describe, expect, it } from 'vitest';
 import { laneMarkAt, placeGhost, type GroundCamera, type Rect } from '../../src/render/groundGhost';
-import { boxAt, trackGaps } from '../../src/render/trackOverlay';
+import { trackGaps } from '../../src/render/trackOverlay';
 import { hasFar, lineShownOn, lineState, measurementLines, nextStep, placeLineTap, projectLines, type Placing } from '../../src/state/lines';
 import { isCurrentTrack, trackFitsClip } from '../../src/storage/trackCache';
 import { regridDraft } from '../../src/state/regrid';
@@ -135,10 +135,23 @@ describe('two-ended track lines', () => {
     expect(lineShownOn(l, 90, true, null)).toBe(true);
     expect(lineShownOn(l, 91, true, null)).toBe(false);
     expect(lineShownOn(l, 91, false, null)).toBe(true);
-    const [p] = projectLines([l], cam, () => 3, 3.6);
+    // While playing, the handles must not flash up for that one picture: the camera places the line all along.
+    expect(lineShownOn(l, 90, true, null, true)).toBe(false);
+    expect(lineShownOn(l, 90, false, null, true)).toBe(true);
+    const [p] = projectLines([l], cam, () => 3, 3.6, { width: 1280, height: 720 });
     const want = cam.project(40, -3, 0, 3.6)!;
     expect(p.near.x).toBeCloseTo(want.x, 4);
     expect(p.near.y).toBeCloseTo(want.y, 4);
+  });
+
+  it('a line the camera looks past is not drawn across the picture', () => {
+    const l: CalibrationLine = { role: 'start', distanceM: 0, near: { x: 600, y: 500 }, far: { x: 640, y: 300 }, farPlaced: true, frame: 0 };
+    const at = (near: { x: number; y: number }, far: { x: number; y: number }) =>
+      projectLines([l], { project: (_s, y) => (y < 0 ? near : far), groundAt: (_x, y) => ({ s: 0, y: y > 400 ? -3 : 4 }) }, () => 0, 1, { width: 1280, height: 720 });
+    expect(at({ x: 600, y: 500 }, { x: 640, y: 300 })).toHaveLength(1);
+    expect(at({ x: -300, y: 800 }, { x: 200, y: 300 })).toHaveLength(1);
+    expect(at({ x: -9743, y: -900 }, { x: 33822, y: 4000 })).toHaveLength(0);
+    expect(at({ x: 600, y: 500 }, { x: 33822, y: 4000 })).toHaveLength(0);
   });
 
   it('next step walks through the whole job in order', () => {
@@ -160,14 +173,6 @@ describe('two-ended track lines', () => {
 
 describe('what the tracking overlay claims', () => {
   const pt = (frame: number): TrackPoint => ({ frame, t: frame / 30, box: { x: frame * 10, y: 100, w: 20, h: 60 }, torso: { x: 0, y: 0 }, footY: 160, source: 'detect', cost: 0 });
-  it('fills one missing frame but not a real gap', () => {
-    const pts = [pt(10), pt(12), pt(30)];
-    expect(boxAt(pts, 11 / 30, 0.15)!.x).toBeCloseTo(110, 6);
-    expect(boxAt(pts, 12 / 30, 0.15)!.x).toBeCloseTo(120, 6);
-    expect(boxAt(pts, 20 / 30, 0.15)).toBeNull();
-    expect(boxAt(pts, 2, 0.15)).toBeNull();
-    expect(boxAt([], 1, 0.15)).toBeNull();
-  });
   it('reports every stretch between the marks where the runner was not seen, in real seconds', () => {
     const seen = [10, 12, 30, 31, 32].map(pt);
     const g = trackGaps(seen, 9, 60, (n) => n / 30, 1);

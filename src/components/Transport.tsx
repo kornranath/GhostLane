@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from 'lucide-react';
 
 interface Props {
@@ -51,26 +52,7 @@ export function Transport({ frame, frameCount, playing, rate, timeLabel, markers
         ))}
       </div>
       <div className="flex items-center gap-1">
-        <IconBtn label="Back 10 frames (Shift+←)" onClick={() => onStep(-10)}>
-          <ChevronsLeft size={18} />
-        </IconBtn>
-        <IconBtn label="Back 1 frame (←)" onClick={() => onStep(-1)}>
-          <ChevronLeft size={18} />
-        </IconBtn>
-        <button
-          aria-label={playing ? 'Pause (Space)' : 'Play (Space)'}
-          onClick={onTogglePlay}
-          className="flex h-11 w-11 items-center justify-center rounded-full bg-ink text-bg"
-          data-testid="play"
-        >
-          {playing ? <Pause size={18} /> : <Play size={18} className="translate-x-px" />}
-        </button>
-        <IconBtn label="Forward 1 frame (→)" onClick={() => onStep(1)}>
-          <ChevronRight size={18} />
-        </IconBtn>
-        <IconBtn label="Forward 10 frames (Shift+→)" onClick={() => onStep(10)}>
-          <ChevronsRight size={18} />
-        </IconBtn>
+        <Buttons playing={playing} onTogglePlay={onTogglePlay} onStep={onStep} />
         <div className="num ml-2 min-w-0 flex-1 truncate text-xs text-muted" data-testid="frame-label">
           {timeLabel}
         </div>
@@ -90,6 +72,34 @@ export function Transport({ frame, frameCount, playing, rate, timeLabel, markers
     </div>
   );
 }
+
+/** Kept apart: the rest of the bar re-renders along with the video. */
+const Buttons = memo(function Buttons({ playing, onTogglePlay, onStep }: Pick<Props, 'playing' | 'onTogglePlay' | 'onStep'>) {
+  return (
+    <>
+      <IconBtn label="Back 10 frames (Shift+←)" onClick={() => onStep(-10)}>
+        <ChevronsLeft size={18} />
+      </IconBtn>
+      <IconBtn label="Back 1 frame (←)" onClick={() => onStep(-1)}>
+        <ChevronLeft size={18} />
+      </IconBtn>
+      <button
+        aria-label={playing ? 'Pause (Space)' : 'Play (Space)'}
+        onClick={onTogglePlay}
+        className="flex h-11 w-11 items-center justify-center rounded-full bg-ink text-bg"
+        data-testid="play"
+      >
+        {playing ? <Pause size={18} /> : <Play size={18} className="translate-x-px" />}
+      </button>
+      <IconBtn label="Forward 1 frame (→)" onClick={() => onStep(1)}>
+        <ChevronRight size={18} />
+      </IconBtn>
+      <IconBtn label="Forward 10 frames (Shift+→)" onClick={() => onStep(10)}>
+        <ChevronsRight size={18} />
+      </IconBtn>
+    </>
+  );
+});
 
 function IconBtn({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
   return (

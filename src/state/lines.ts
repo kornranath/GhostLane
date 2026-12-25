@@ -60,9 +60,10 @@ export function measurementLines(lines: readonly CalibrationLine[], setup: ClipS
   }));
 }
 
-/** On a panning clip a tapped line is only right on the frame it was tapped on. */
-export const lineShownOn = (l: CalibrationLine, frame: number, pan: boolean, fallbackFrame: number | null) =>
-  hasNear(l) && (!pan || (l.frame ?? fallbackFrame) === frame);
+/** On a panning clip a tapped line is only right on the frame it was tapped on. While playing, its handles would flash up
+ *  there for one picture. */
+export const lineShownOn = (l: CalibrationLine, frame: number, pan: boolean, fallbackFrame: number | null, playing = false) =>
+  hasNear(l) && (!pan || (!playing && (l.frame ?? fallbackFrame) === frame));
 
 export interface ProjectedLine {
   distanceM: number;
@@ -70,8 +71,13 @@ export interface ProjectedLine {
   far: Pt;
 }
 
-/** Where the solved camera says the placed lines are at time t (reaching as far across the track as the taps). */
-export function projectLines(lines: readonly CalibrationLine[], cam: GroundCamera, tOf: (l: CalibrationLine) => number | null, t: number): ProjectedLine[] {
+/**
+ * Where the solved camera says the placed lines are at time t (reaching as far across the track as the taps).
+ * A line with an end more than a picture away is left out: the camera is then looking past it, and a line drawn
+ * between two points that far off sweeps across the whole picture from frame to frame.
+ */
+export function projectLines(lines: readonly CalibrationLine[], cam: GroundCamera, tOf: (l: CalibrationLine) => number | null, t: number, size: { width: number; height: number }): ProjectedLine[] {
+  const nearby = (p: Pt) => p.x > -size.width && p.x < 2 * size.width && p.y > -size.height && p.y < 2 * size.height;
   return lines.flatMap((l) => {
     if (!hasNear(l)) return [];
     const tl = tOf(l);
@@ -79,7 +85,7 @@ export function projectLines(lines: readonly CalibrationLine[], cam: GroundCamer
     const b = tl === null || !hasFar(l) ? null : cam.groundAt(l.far.x, l.far.y, tl);
     const near = cam.project(l.distanceM, a && b ? a.y : -0.61, 0, t);
     const far = cam.project(l.distanceM, a && b ? b.y : 0.61, 0, t);
-    return near && far ? [{ distanceM: l.distanceM, near, far }] : [];
+    return near && far && nearby(near) && nearby(far) ? [{ distanceM: l.distanceM, near, far }] : [];
   });
 }
 

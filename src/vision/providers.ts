@@ -76,6 +76,7 @@ export function syntheticProvider(scene: SyntheticScene): TrackingProvider {
       return syntheticDetections(scene, f, REALISTIC_NOISE);
     },
     gray: async (f) => {
+      await yieldEvery();
       renderSyntheticFrame(ctx, scene, f);
       return toGray(ctx.getImageData(0, 0, width, height).data, width, height, ds);
     },
