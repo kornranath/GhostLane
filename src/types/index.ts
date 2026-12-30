@@ -62,6 +62,10 @@ export interface Run {
   tags: string[];
   windMps?: number;
   notes?: string;
+  /** Steps from start to finish, counted by the coach. */
+  steps?: number;
+  /** Reaction time entered by the coach, s. Never part of totalTimeS. */
+  reactionS?: number;
   isDemo?: boolean;
   schemaVersion: number;
   updatedAt: number;
@@ -127,6 +131,10 @@ export interface RunnerDraft {
   seed?: { frame: number; x: number; y: number };
   keyframes?: { frame: number; x: number; y: number }[];
   deletedFrames?: number[];
+  /** Steps over the whole distance, ground contacts marked on the video (frames), measured reaction time (s). */
+  steps?: number;
+  contacts?: number[];
+  reactionS?: number;
 }
 
 export interface ClipSetup {

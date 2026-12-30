@@ -24,6 +24,33 @@ export interface SamplingOptions {
  * @param slowMo slow-motion factor (real time = video time / slowMo)
  * @param events frames of the start, finish and anchors (dense sampling around each)
  */
+/** What a stored frame shows: the frame whose picture it is, and when that was captured. */
+export interface ShownClock {
+  /** The frame first showing this picture (the frame itself unless it is a repeat). */
+  pictureOf(frame: number): number;
+  /** When the picture was taken, on the file's time scale. */
+  time(frame: number): number;
+}
+
+/**
+ * Clock of footage with repeated frames. Whatever is drawn on such a clip has to pause with the picture and carry on with
+ * it: moved on by the file's own times it jerks against the runner at every repeat (five times a second for 25 fps
+ * stored at 30). Without a regular pattern of repeats the file's times are kept.
+ */
+export function shownClock(frames: readonly number[], pts: readonly number[], repeated: ReadonlySet<number>): ShownClock {
+  const at = (f: number) => pts[Math.max(0, Math.min(pts.length - 1, f))];
+  if (repeated.size < 2) return { pictureOf: (f) => f, time: at };
+  const cap = captureTimes(frames, pts, repeated);
+  const order = frames.filter((f) => !repeated.has(f));
+  // Only where the pattern was found (fitted times differ from the file's): a still camera repeats pictures too.
+  const regular = new Set<number>();
+  order.forEach((_, i) => {
+    for (let k = Math.max(0, i - 2); k <= Math.min(order.length - 1, i + 2); k++) if (Math.abs(cap.get(order[k])! - pts[order[k]]) > 1e-6) return void regular.add(order[i]);
+  });
+  const pictureOf = (f: number) => (repeated.has(f) && regular.has(f - 1) ? f - 1 : f);
+  return { pictureOf, time: (f) => (regular.has(pictureOf(f)) ? cap.get(pictureOf(f))! : at(f)) };
+}
+
 /**
  * When each frame was really captured, for footage with repeated frames (25 fps broadcast stored at 30 fps
  * repeats every sixth). The file's timestamps then advance unevenly compared with the action: by up to a frame,

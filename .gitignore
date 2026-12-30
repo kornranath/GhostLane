@@ -9,3 +9,7 @@ public/mediapipe/
 # User footage for the integration test: never committed (public repo, athletes may be minors)
 tests/fixtures/*
 !tests/fixtures/README.md
+/*.mp4
+/*.mov
+/*.m4v
+/*.webm

@@ -1,6 +1,6 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, FolderOpen, PanelRight, PlayCircle, Users, X } from 'lucide-react';
-import type { AnalysisDraft, CalibrationLine } from './types';
+import { CircleHelp, FolderOpen, Moon, PanelRight, Sun, Users, X } from 'lucide-react';
+import type { AnalysisDraft, CalibrationLine, RunnerDraft } from './types';
 import { eventLabel } from './types';
 import type { FrameSource } from './sources/FrameSource';
 import { VideoFileSource } from './sources/VideoFileSource';
@@ -9,17 +9,18 @@ import type { SyntheticFps, SyntheticVariantId } from './sources/syntheticScene'
 import { getDraft, putRun, approvePR, saveDraft, uuid, hasDemoData, getTrack, putTrack, deleteTrack } from './storage/db';
 import { backgroundWarp, runTracking, sameAnswers, RunnerNotFound, TrackingCancelled, type TrackingData } from './engine/trackingPipeline';
 import { buildTorsoSeries, mergeKeyframes } from './engine/keyframes';
+import { shownClock } from './engine/sampling';
 import { steadyTrack } from './engine/steadyTrack';
 import { focalFromHfov } from './engine/cameraModel';
 import { VisionClient } from './vision/visionClient';
 import { grayDownscaleFor, syntheticProvider, videoProvider } from './vision/providers';
 import { TrackPanel, type TrackProgress, type VisionStatus } from './components/TrackPanel';
-import { decimalsFor, detectSlowMo } from './engine/timing';
+import { decimalsFor, detectSlowMo, nearestIndex } from './engine/timing';
 import { gapAt, gapLabel, gapMoment, isLevel, ghostStateAt, formatGapDistance, formatGapTime, type Gap } from './engine/ghost';
 import { mpsToKmh, sampleCurve } from './engine/kinematics';
 import { modelV } from './engine/sprintModel';
 import { buildPaceLineGeometry } from './render/paceLineGeometry';
-import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, ghostFromRun, runnerDistanceAt } from './state/analysis';
+import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, runnerDistanceAt } from './state/analysis';
 import { hasFar, lineShownOn, measurementLines, nextStep, placeLineTap, projectLines, type LineEnd, type Placing } from './state/lines';
 import { rangeOpacity, trackGaps, trailAt } from './render/trackOverlay';
 import { regridDraft } from './state/regrid';
@@ -31,15 +32,18 @@ import { VideoStage, type StageOverlay } from './components/VideoStage';
 import { Transport } from './components/Transport';
 import { LiveFrame } from './components/LiveFrame';
 import { AnalysePanel } from './components/AnalysePanel';
-import { GhostPanel, type GhostOption } from './components/GhostPanel';
-import { ResultsPanel, type RunnerResultView } from './components/ResultsPanel';
+import { GhostPanel } from './components/GhostPanel';
+import { StartPage } from './components/StartPage';
+import { TelemetryDeck, useDeck } from './components/TelemetryDeck';
+import { LiveContext } from './components/live';
+import { useTheme } from './components/theme';
+import { GHOST_COLORS, ghostOptions, resolveGhosts } from './state/ghosts';
+import { ResultsPanel, basisLabel, type RunnerResultView } from './components/ResultsPanel';
 import { SquadDialog } from './components/SquadDialog';
-import { FilmingGuide } from './components/FilmingGuide';
+import { HelpDialog } from './components/HelpDialog';
 import { Button, Tabs } from './components/ui';
-import { formatTimeWithUncertainty } from './engine/timing';
 
 type Tab = 'analyse' | 'ghosts' | 'results';
-const GHOST_COLOR = '#00E5FF';
 /** The tracked runner's box: never a ghost's colour, or the two read as one thing. */
 const RUNNER_COLOR = '#F3F6FC';
 
@@ -59,7 +63,8 @@ export default function App() {
   const [rate, setRate] = useState(1);
   const [active, setActive] = useState(0);
   const [tab, setTab] = useState<Tab>('analyse');
-  const [ghostChoice, setGhostChoice] = useState('auto');
+  const [ghostChoices, setGhostChoices] = useState<string[]>(['auto']);
+  const [targetText, setTargetText] = useState('');
   const [ghostsOn, setGhostsOn] = useState(true);
   const [opacity, setOpacity] = useState(0.85);
   const [hud, setHud] = useState(true);
@@ -69,6 +74,9 @@ export default function App() {
   const [loading, setLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [modal, setModal] = useState<'squad' | 'guide' | null>(null);
+  /** The athlete whose page the squad dialog opens with. */
+  const [athletePage, setAthletePage] = useState<string | null>(null);
+  const [theme, toggleTheme] = useTheme();
   const [railOpen, setRailOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [anchorDist, setAnchorDist] = useState('30');
@@ -96,7 +104,8 @@ export default function App() {
     setActive(0);
     setPlacing(null);
     setLineDrag(null);
-    setGhostChoice('auto');
+    setGhostChoices(['auto']);
+    setTargetText('');
     setPlaying(false);
     setSeeding(false);
     setEditing(false);
@@ -474,25 +483,6 @@ export default function App() {
     });
   }, [source, draft, squad, tracks]);
 
-  const views: RunnerResultView[] = useMemo(() => {
-    if (!draft) return [];
-    return draft.runners.map((r, i) => {
-      const result = results[i] ?? null;
-      const athlete = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
-      const pr = squad.prRunFor(r.athleteId, draft.setup.event);
-      const savedRun = r.savedRunId ? squad.runById.get(r.savedRunId) ?? null : null;
-      return {
-        index: i,
-        result,
-        athlete,
-        pr,
-        comparison: result ? comparePR(result.totalTimeS, result.uncertaintyS, pr) : null,
-        savedRun,
-        savedAsPR: !!savedRun && pr?.id === savedRun.id,
-      };
-    });
-  }, [draft, results, squad]);
-
   const onSave = useCallback(
     async (index: number, approve: boolean) => {
       if (!draft || !source) return;
@@ -501,7 +491,7 @@ export default function App() {
       if (!r?.athleteId || !result) return;
       setBusy(true);
       try {
-        const run = buildRun(uuid(), r.athleteId, result, draft.setup, { fileName: draft.fileName, fingerprint: draft.fingerprint, fileFps: source.fileFps, isDemo: source.kind === 'synthetic' });
+        const run = buildRun(uuid(), r.athleteId, result, draft.setup, { fileName: draft.fileName, fingerprint: draft.fingerprint, fileFps: source.fileFps, isDemo: source.kind === 'synthetic' }, r);
         await putRun(run);
         if (approve) await approvePR(run);
         updateDraft((d) => ({ ...d, step: 'results', runners: d.runners.map((x, j) => (j === index ? { ...x, savedRunId: run.id } : x)) }));
@@ -516,32 +506,15 @@ export default function App() {
   // ---------------- Derived: ghost ----------------
 
   const activeRunner = draft?.runners[active];
-  const ghostOptions: (GhostOption & { runId: string; athleteId: string })[] = useMemo(() => {
-    if (!draft) return [];
-    return squad.prs
-      .filter((p) => p.event.distanceM === draft.setup.event.distanceM && p.event.startType === draft.setup.event.startType)
-      .flatMap((p) => {
-        const run = squad.runById.get(p.runId);
-        const a = squad.athleteById.get(p.athleteId);
-        if (!run || !a) return [];
-        const t = formatTimeWithUncertainty(run.totalTimeS, run.uncertaintyS).value;
-        const own = p.athleteId === activeRunner?.athleteId;
-        return [{ key: p.key, label: own ? `PR ${t}` : `${a.name.split(' ')[0].toUpperCase()} ${t}`, color: GHOST_COLOR, runId: run.id, athleteId: a.id }];
-      });
-  }, [draft, squad, activeRunner?.athleteId]);
-
-  const resolvedGhostKey = useMemo(() => {
-    if (ghostChoice === 'none') return null;
-    if (ghostChoice === 'auto') return ghostOptions.find((o) => o.athleteId === activeRunner?.athleteId)?.key ?? null;
-    return ghostOptions.some((o) => o.key === ghostChoice) ? ghostChoice : null;
-  }, [ghostChoice, ghostOptions, activeRunner?.athleteId]);
-
-  const ghost = useMemo(() => {
-    const opt = ghostOptions.find((o) => o.key === resolvedGhostKey);
-    if (!opt) return null;
-    const run = squad.runById.get(opt.runId)!;
-    return ghostFromRun(run, squad.athleteById.get(opt.athleteId), GHOST_COLOR, opt.label);
-  }, [ghostOptions, resolvedGhostKey, squad]);
+  const event = setup?.event;
+  const athleteId = activeRunner?.athleteId ?? null;
+  const savedRunId = activeRunner?.savedRunId ?? null;
+  const options = useMemo(() => (event ? ghostOptions(squad, event, athleteId) : []), [squad, event, athleteId]);
+  const { ghosts: chosenGhosts, target } = useMemo(
+    () => (event ? resolveGhosts(squad, event, athleteId, ghostChoices, targetText ? Number(targetText) : null, squad.historyTaus(athleteId), savedRunId) : { ghosts: [], target: null }),
+    [squad, event, athleteId, ghostChoices, targetText, savedRunId],
+  );
+  const ghosts = useMemo(() => chosenGhosts.filter((g) => g !== null), [chosenGhosts]);
 
   const activeResult = results[active] ?? null;
   const activeTrack = activeRunner ? tracks[activeRunner.id] ?? null : null;
@@ -560,29 +533,105 @@ export default function App() {
   // A tracked run's clock starts where its measurement does: between the last frame at rest and the marked one (or at the
   // crossing of the fly line). Counted from the marked frame, a run's own ghost would trail it by half a frame.
   const zeroS = source && activeRunner?.startFrame != null ? activeResult?.tracked?.t0VideoS ?? source.frameTime(activeRunner.startFrame) : null;
-  const realTimeAt = (f: number) => (source && setup && zeroS !== null ? (source.frameTime(f) - zeroS) / setup.slowMoFactor : null);
+  // Footage with repeated frames: the clock, the ghost and the marks pause with the picture (engine/sampling.ts).
+  const clock = useMemo(
+    () => (source && activeTrack?.repeated.length ? shownClock(activeTrack.poses.map((p) => p.frame), source.pts, new Set(activeTrack.repeated)) : null),
+    [source, activeTrack],
+  );
+  const takenAt = (f: number) => (clock ? clock.time(f) : source ? source.frameTime(f) : 0);
+  const realTimeAt = (f: number) => (source && setup && zeroS !== null ? (takenAt(f) - zeroS) / setup.slowMoFactor : null);
   /** Everything that depends on the moment shown. */
   const momentAt = (f: number) => {
     const inMeasuredRange = !!source && !!measured?.length && f >= measured[0] && f <= measured[measured.length - 1];
     const tReal = realTimeAt(f);
     const tGap = tReal !== null && activeResult ? gapMoment(tReal, activeResult.totalTimeS) : 0;
-    const gap: Gap | null = ghost && tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tGap, runnerDistanceAt(activeResult, setup, tGap)) : null;
+    const racing = ghosts.map((ghost) => {
+      const gap: Gap | null = tReal !== null && tReal >= 0 && activeResult && setup ? gapAt(ghost, tGap, runnerDistanceAt(activeResult, setup, tGap)) : null;
+      return {
+        ghost,
+        state: tReal !== null ? ghostStateAt(ghost, tReal) : null,
+        gap,
+        color: gap && !isLevel(gap) ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null,
+        text: gap ? `${formatGapDistance(gap.distanceM)} · ${formatGapTime(gap.timeS)}` : null,
+      };
+    });
     return {
       videoT: source ? source.frameTime(f) : 0,
       inMeasuredRange,
       camera: solved && inMeasuredRange ? solved : null,
       tReal,
-      ghostState: ghost && tReal !== null ? ghostStateAt(ghost, tReal) : null,
-      gap,
-      gapColor: gap && !isLevel(gap) ? (gap.runnerAhead ? '#00E676' : '#FF3B5C') : null,
-      gapText: gap ? `${formatGapDistance(gap.distanceM)} · ${formatGapTime(gap.timeS)}` : null,
+      racing,
     };
   };
-  const { inMeasuredRange, tReal, gap, gapColor, gapText } = momentAt(frame);
+  const { inMeasuredRange, tReal, racing } = momentAt(frame);
+
+  // ---------------- Derived: what the panels show ----------------
+
+  const contacts = activeRunner?.contacts;
+  const contactTimes = useMemo(
+    () => (contacts ?? []).flatMap((f) => (source && zeroS !== null ? [((clock ? clock.time(f) : source.frameTime(f)) - zeroS) / (setup?.slowMoFactor ?? 1)] : [])),
+    [contacts, source, clock, zeroS, setup?.slowMoFactor],
+  );
+  const views: RunnerResultView[] = useMemo(() => {
+    if (!draft) return [];
+    return draft.runners.map((r, i) => {
+      const result = results[i] ?? null;
+      const athlete = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
+      const pr = squad.prRunFor(r.athleteId, draft.setup.event);
+      const savedRun = r.savedRunId ? squad.runById.get(r.savedRunId) ?? null : null;
+      return {
+        index: i,
+        runner: r,
+        result,
+        athlete,
+        pr,
+        comparison: result ? comparePR(result.totalTimeS, result.uncertaintyS, pr) : null,
+        savedRun,
+        savedAsPR: !!savedRun && pr?.id === savedRun.id,
+        ghosts:
+          i === active
+            ? ghosts.filter((g) => g.id !== savedRun?.id).map((g) => ({ label: g.label, curve: g.curve, color: `var(--color-ghost${1 + Math.max(0, GHOST_COLORS.findIndex((c) => c === g.color))})` }))
+            : pr && pr.id !== savedRun?.id
+              ? [{ label: 'PR', curve: pr.curve, color: 'var(--color-ghost1)' }]
+              : [],
+        contactTimes: i === active ? contactTimes : [],
+        active: i === active,
+      };
+    });
+  }, [draft, results, squad, active, ghosts, contactTimes]);
+
+  /** Shows the moment t seconds into the active runner's race. */
+  const seekTime = useCallback(
+    (t: number) => {
+      if (!source || zeroS === null) return;
+      void seek(nearestIndex(source.pts, zeroS + t * (setup?.slowMoFactor ?? 1)));
+    },
+    [source, zeroS, setup?.slowMoFactor, seek],
+  );
+  /** Changes that do not touch the time: the run stays saved, and what belongs to it is stored with it. */
+  const patchExtras = useCallback(
+    (index: number, patch: Partial<RunnerDraft>) => {
+      updateDraft((d) => ({ ...d, runners: d.runners.map((r, i) => (i === index ? { ...r, ...patch } : r)) }));
+      const saved = squad.runById.get(draft?.runners[index]?.savedRunId ?? '');
+      if (saved && ('steps' in patch || 'reactionS' in patch)) void putRun({ ...saved, ...('steps' in patch ? { steps: patch.steps } : {}), ...('reactionS' in patch ? { reactionS: patch.reactionS } : {}) }).then(squad.refresh);
+    },
+    [updateDraft, squad, draft?.runners],
+  );
+  /** A second mark on the same frame takes the first one back. */
+  const markContact = useCallback(() => {
+    const f = frameNow();
+    const now = contacts ?? [];
+    const next = now.includes(f) ? now.filter((x) => x !== f) : [...now, f].sort((a, b) => a - b);
+    patchExtras(active, { contacts: next.length ? next : undefined });
+  }, [frameNow, contacts, patchExtras, active]);
+  const refreshSquad = useCallback(() => void squad.refresh(), [squad]);
+  const deckFits = useDeck();
+  const chartInDeck = deckFits && tab !== 'analyse' && !!activeResult;
+  const activeView = views[active];
 
   const ghostNotice = (() => {
     if (!draft) return null;
-    if (!ghost) return ghostOptions.length ? 'No ghost selected.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first.`;
+    if (!ghosts.length) return ghostChoices[0] === 'none' ? 'No ghost selected.' : options.length || ghostChoices.includes('target') ? 'Choose a ghost above.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first, or race a target time.`;
     if (activeRunner?.startFrame == null) return 'Mark the runner’s start so the ghost can sync to t = 0.';
     if (pan && activeTrack?.cameraKind === 'tripod') return 'This clip was tracked as Tripod. Track the runner again in Analyse to measure how the camera moved.';
     if (!geometry && !still) {
@@ -619,22 +668,22 @@ export default function App() {
       (draftRunners ?? []).map((r) => {
         const tr = tracks[r.id];
         if (!source || !tr) return null;
-        return steadyTrack({ points: tr.points, edits: { manual: r.keyframes ?? [], deleted: r.deletedFrames ?? [] }, frameTime: (n) => source.frameTime(n), poses: tr.poses, k1: tr.k1, width: source.width, height: source.height, slowMo, unknownCamera: tr.panStatus !== 'tripod' });
+        return steadyTrack({ points: tr.points, edits: { manual: r.keyframes ?? [], deleted: r.deletedFrames ?? [] }, frameTime: (n) => source.frameTime(n), takenAt: clock?.time, poses: tr.poses, k1: tr.k1, width: source.width, height: source.height, slowMo, unknownCamera: tr.panStatus !== 'tripod' });
       }),
-    [source, draftRunners, tracks, slowMo],
+    [source, draftRunners, tracks, slowMo, clock],
   );
   const trackDrawAt = (frame: number) => {
     if (!source || !draft) return null;
     const tv = source.frameTime(frame);
     const boxes = draft.runners.flatMap((r, i) => {
-      const s = steadied[i]?.at(tv);
+      const s = steadied[i]?.at(tv, takenAt(frame));
       if (!s?.box) return [];
       const a = r.athleteId ? squad.athleteById.get(r.athleteId) : undefined;
       return [{ box: s.box, opacity: s.boxSeen, color: i === active ? RUNNER_COLOR : '#8B95A9', label: i === active ? a?.name.split(' ')[0] ?? `Runner ${i + 1}` : undefined }];
     });
     if (!merged || !activeRunner) return boxes.length ? { boxes, path: [], current: null, editable: false } : null;
     const manualHere = (activeRunner.keyframes ?? []).some((k) => k.frame === frame);
-    const calm = steadied[active]?.at(tv);
+    const calm = steadied[active]?.at(tv, takenAt(frame));
     const inTrack = series && tv >= series.tMin && tv <= series.tMax;
     const exact = editing || manualHere;
     const current = exact
@@ -664,10 +713,7 @@ export default function App() {
   // On a panning clip a tapped line is only right on its own frame; elsewhere the solved camera places it.
   const NOWHERE = { x: NaN, y: NaN };
   const overlayAt = (frame: number): StageOverlay => {
-    const { videoT, camera, tReal, ghostState, gap, gapColor } = momentAt(frame);
-    // From rest both stand on the line until t = 0: shown before it too, so that the label does not grow at the start.
-    const pill = gap ?? (ghost && activeResult && setup?.event.startType !== 'flying' ? { distanceM: 0, timeS: 0, runnerAhead: false } : null);
-    const label = pill && gapLabel(pill);
+    const { videoT, camera, tReal, racing } = momentAt(frame);
     const fade =
       camera && source && measured && activeRunner?.startFrame != null && activeRunner.finishFrame != null
         ? rangeOpacity(videoT, { from: source.frameTime(measured[0]), to: source.frameTime(measured[measured.length - 1]) }, { start: source.frameTime(activeRunner.startFrame), finish: source.frameTime(activeRunner.finishFrame) }, { from: source.frameTime(0), to: source.frameTime(source.frameCount() - 1) }, 0.3 * slowMo)
@@ -676,20 +722,29 @@ export default function App() {
     return {
     geometry,
     paceLines:
-      ghost && ghostState && ghostsOn && (geometry || camera)
-        ? [
-            {
-              distanceM: ghostState.d,
-              color: ghost.color,
-              label: ghost.label,
-              gapText: label?.full ?? null,
-              edgeText: label?.short ?? null,
-              gapColor,
-              opacity: ghostState.opacity * opacity * fade,
-              heightM: ghost.heightM,
-              underHud: hud,
-            },
-          ]
+      ghostsOn && (geometry || camera)
+        ? racing.flatMap(({ ghost, state, gap, color }, i) => {
+            if (!state) return [];
+            // From rest both stand on the line until t = 0: shown before it too, so that the label does not grow at the start.
+            const pill = gap ?? (activeResult && setup?.event.startType !== 'flying' ? { distanceM: 0, timeS: 0, runnerAhead: false } : null);
+            const label = pill && gapLabel(pill);
+            return [
+              {
+                distanceM: state.d,
+                color: ghost.color,
+                label: ghost.label,
+                // Several ghosts: their gaps are listed in the corner, and only the names stand on the track. Full labels would cover the runners.
+                gapText: racing.length > 1 && hud ? null : label?.full ?? null,
+                edgeText: label?.short ?? null,
+                gapColor: color,
+                opacity: state.opacity * opacity * fade,
+                heightM: ghost.heightM,
+                underHud: hud,
+                row: i,
+                rows: racing.length,
+              },
+            ];
+          })
         : [],
     ground: camera ? { camera, t: videoT, runnerS: series && setup && activeResult && tReal !== null ? runnerDistanceAt(activeResult, setup, tReal) : null } : null,
     calibration: calibration.map((l, i) => (shownHere[i] ? l : { ...l, near: NOWHERE, far: NOWHERE })),
@@ -762,7 +817,9 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA') && (t as HTMLInputElement).type !== 'range') return;
-      if (!source || modal) return;
+      if (modal) return;
+      if (e.key === '?') return setModal('guide');
+      if (!source) return;
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
@@ -775,6 +832,7 @@ export default function App() {
         const d = Number(anchorDist);
         if (d > 0 && setup && d < setup.event.distanceM) addAnchor(d);
       } else if (e.key === 'g' || e.key === 'G') setGhostsOn((v) => !v);
+      else if (e.key === 'k' || e.key === 'K') markContact();
       else if (e.key === 'Escape') {
         setPlacing(null);
         setSeeding(false);
@@ -783,9 +841,21 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, modal, togglePlay, step, markStart, markFinish, addAnchor, anchorDist, setup]);
+  }, [source, modal, togglePlay, step, markStart, markFinish, addAnchor, markContact, anchorDist, setup]);
 
   // ---------------- Render helpers ----------------
+
+  const openSquad = (id: string | null = null) => {
+    setAthletePage(id);
+    setModal('squad');
+  };
+  /** Everything about the clip is stored as it is changed: leaving it loses nothing. */
+  const goHome = () => {
+    if (!source || progress) return;
+    source.dispose();
+    setSource(null);
+    setDraft(null);
+  };
 
   const formatFrame = useCallback((n: number) => (source ? `#${n} · ${source.frameTime(n).toFixed(3)}s` : `#${n}`), [source]);
   const clockDec = setup ? Math.min(2, decimalsFor(1 / setup.captureFps)) : 2;
@@ -804,9 +874,10 @@ export default function App() {
 
   const markers = activeRunner
     ? [
-        ...(activeRunner.startFrame != null ? [{ frame: activeRunner.startFrame, color: '#00E5FF', label: 'Start' }] : []),
-        ...(activeRunner.finishFrame != null ? [{ frame: activeRunner.finishFrame, color: '#F3F6FC', label: 'Finish' }] : []),
-        ...activeRunner.anchors.map((a) => ({ frame: a.frame, color: '#FFB800', label: `${a.distanceM} m` })),
+        ...(activeRunner.startFrame != null ? [{ frame: activeRunner.startFrame, color: 'var(--color-ghost1)', label: 'Start' }] : []),
+        ...(activeRunner.finishFrame != null ? [{ frame: activeRunner.finishFrame, color: 'var(--color-ink)', label: 'Finish' }] : []),
+        ...activeRunner.anchors.map((a) => ({ frame: a.frame, color: 'var(--color-ghost2)', label: `${a.distanceM} m` })),
+        ...(contacts ?? []).map((f) => ({ frame: f, color: 'var(--color-muted)', label: 'Foot down', small: true })),
       ]
     : [];
 
@@ -820,18 +891,19 @@ export default function App() {
         if (f) void openFile(f);
       }}
     >
-      <header className="app-header flex min-w-0 items-center gap-2 overflow-hidden border-b border-line bg-bg px-3 py-1.5">
-        <div className="mr-auto flex items-center gap-2">
-          <img src="/favicon.svg" alt="" className="h-7 w-7" />
-          <span className="hidden text-sm font-semibold tracking-[0.2em] min-[400px]:inline">GHOSTLANE</span>
-        </div>
+      <header className="app-header flex min-w-0 shrink-0 items-center gap-1.5 overflow-hidden border-b border-line bg-bg px-3 py-1.5 sm:gap-2">
+        <button className="mr-auto flex min-h-11 min-w-0 items-center gap-2" onClick={goHome} aria-label="GhostLane start page">
+          <img src="/favicon.svg" alt="" className="h-8 w-8 shrink-0 rounded-md" />
+          <span className="head hidden text-2xl tracking-wide min-[430px]:inline">Ghostlane</span>
+          {source && draft && <span className="ml-3 hidden truncate border-l border-line pl-4 text-xs text-muted lg:inline">{source.name}</span>}
+        </button>
         <input ref={fileInput} type="file" accept="video/*,.mp4,.mov,.m4v,.webm" className="hidden" onChange={(e) => e.target.files?.[0] && void openFile(e.target.files[0])} />
         <Button onClick={() => fileInput.current?.click()} aria-label="Open video">
           <FolderOpen size={16} /> <span className="hidden sm:inline">Open video</span>
         </Button>
         <select
           aria-label="Load a demo clip"
-          className="h-11 w-[5.75rem] min-w-0 rounded-md border border-line bg-panel2 px-2 text-sm sm:w-auto"
+          className="h-11 w-[5.25rem] min-w-0 rounded-md border border-line bg-panel2 px-2 text-sm sm:w-auto"
           value=""
           onChange={(e) => {
             const d = DEMOS.find((x) => x.id === e.target.value);
@@ -846,11 +918,14 @@ export default function App() {
             </option>
           ))}
         </select>
-        <Button onClick={() => setModal('squad')} aria-label="Squad">
+        <Button onClick={() => openSquad()} aria-label="Squad">
           <Users size={16} /> <span className="hidden sm:inline">Squad</span>
         </Button>
-        <Button variant="ghost" onClick={() => setModal('guide')} aria-label="How to film">
-          <BookOpen size={16} />
+        <Button variant="ghost" className="!px-0" onClick={toggleTheme} aria-label={theme === 'sun' ? 'Dark mode' : 'Sunlight mode'} title={theme === 'sun' ? 'Dark mode' : 'Sunlight mode: high contrast for outdoors'} data-testid="theme">
+          {theme === 'sun' ? <Moon size={18} /> : <Sun size={18} />}
+        </Button>
+        <Button variant="ghost" className="!px-0" onClick={() => setModal('guide')} aria-label="Help" title="How to film, and keyboard shortcuts (?)">
+          <CircleHelp size={18} />
         </Button>
       </header>
 
@@ -864,11 +939,12 @@ export default function App() {
       )}
 
       {!source || !draft ? (
-        <EmptyState loading={loading} onOpen={() => fileInput.current?.click()} onDemo={() => void loadDemo()} onGuide={() => setModal('guide')} onSquad={() => setModal('squad')} athletes={squad.athletes.length} />
+        <StartPage loading={loading} onOpen={() => fileInput.current?.click()} onDemo={() => void loadDemo()} onGuide={() => setModal('guide')} onSquad={() => openSquad()} onAthlete={openSquad} athletes={squad.athletes} runs={squad.runs} prs={squad.prs} />
       ) : (
+        <LiveContext.Provider value={{ source, frame, timeAt: realTimeAt }}>
         <div className="workspace">
           <div className="stage-col">
-            <div className="stage-wrap">
+            <div className="stage-wrap on-video">
               <VideoStage
                 source={source}
                 overlay={overlay}
@@ -885,47 +961,56 @@ export default function App() {
                         const clock = clockAt(realTimeAt(frame));
                         return (
                           // One row on a phone: two cover a quarter of the picture, and the label on the ghost with it (ghostRig.ts: HUD_BOTTOM).
-                          <div className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/65 px-2.5 py-1.5 max-sm:flex max-sm:flex-row-reverse max-sm:items-baseline max-sm:gap-2 max-sm:py-1" data-testid="hud-clock">
+                          <div className="plate plate-cut pointer-events-none absolute left-2 top-2 px-3 py-1.5 max-sm:flex max-sm:flex-row-reverse max-sm:items-baseline max-sm:gap-2 max-sm:py-1" data-testid="hud-clock">
                             <div className="micro !text-[9.5px]">
                               <span className="max-sm:hidden">{eventLabel(draft.setup.event)} · </span>
                               {clock.tag}
                             </div>
-                            <div className="num text-2xl font-semibold leading-tight">{clock.text}</div>
+                            <div className="num text-2xl font-bold leading-tight sm:text-[2.1rem] sm:leading-none">{clock.text}</div>
                           </div>
                         );
                       }}
                     </LiveFrame>
                     <div className="pointer-events-none absolute inset-2 flex flex-col items-end gap-1">
                       {liveSpeed !== null && (
-                        <div className="rounded-md bg-black/65 px-2.5 py-1 text-right">
+                        <div className="plate plate-cut-r px-3 py-1.5 text-right max-sm:py-1">
                           <div className="micro !text-[9.5px]">speed · {activeResult?.method === 'tracked' ? (activeResult.tracked?.leansOnModel ? 'model est.' : activeResult.confidence === 'low' ? 'tracked est.' : 'tracked') : 'model est.'}</div>
-                          <div className="num text-sm">
-                            {liveSpeed.toFixed(1)} m/s <span className="text-muted">{mpsToKmh(liveSpeed).toFixed(0)} km/h</span>
+                          <div className="num text-sm font-bold sm:text-xl sm:leading-tight">
+                            {liveSpeed.toFixed(1)} <span className="text-xs font-normal">m/s</span> <span className="text-xs font-normal text-muted">{mpsToKmh(liveSpeed).toFixed(0)} km/h</span>
                           </div>
                         </div>
                       )}
-                      {ghost && gap && (
+                      {racing.some((g) => g.gap) && (
                         // On a phone it moves to the bottom: at the top it covers the label on the ghost. The tapping prompts
                         // need that place while they are shown. It outlasts the ghost, which is gone 2 s after its own finish.
-                        <div className={`num rounded-full border bg-black/70 px-3 py-1 text-xs max-sm:mt-auto ${seeding || placing ? 'max-sm:hidden' : ''}`} style={{ borderColor: gapColor ?? undefined }} data-testid="hud-gap">
-                          <span className="text-ink">{ghost.label}</span>{' '}
-                          <span style={{ color: gapColor ?? undefined }}>{gapText}</span> <span className="text-muted">est.</span>
+                        <div className={`plate num overflow-hidden text-xs max-sm:mt-auto ${seeding || placing ? 'max-sm:hidden' : ''}`} data-testid="hud-gap">
+                          {racing.map(
+                            (g) =>
+                              g.gap && (
+                                <div key={g.ghost.id} className="flex items-center justify-between gap-3 border-l-4 px-2.5 py-1" style={{ borderColor: g.ghost.color }}>
+                                  <span className="max-w-36 truncate">{g.ghost.label}</span>{' '}
+                                  <span>
+                                    <span style={{ color: g.color ?? undefined }}>{g.text}</span> <span className="text-muted">est.</span>
+                                  </span>
+                                </div>
+                              ),
+                          )}
                         </div>
                       )}
                     </div>
                   </>
                 )}
                 {seeding && (
-                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-bg" data-testid="seed-prompt">
+                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1" data-testid="seed-prompt">
                     {trackError ? 'No one found there. Tap the runner again' : 'Tap the runner’s body'}
                   </div>
                 )}
                 {placingText && (
-                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-bg" data-testid="place-prompt">
+                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1" data-testid="place-prompt">
                     {placingText}
                   </div>
                 )}
-                <button className="landscape-only absolute right-2 bottom-16 z-10 h-11 w-11 items-center justify-center rounded-full bg-black/70" aria-label="Toggle panel" onPointerDown={(e) => e.stopPropagation()} onClick={() => setRailOpen((v) => !v)}>
+                <button className="landscape-only absolute right-2 bottom-28 z-10 h-11 w-11 items-center justify-center rounded-full bg-black/70" aria-label="Toggle panel" onPointerDown={(e) => e.stopPropagation()} onClick={() => setRailOpen((v) => !v)}>
                   <PanelRight size={18} />
                 </button>
               </VideoStage>
@@ -954,6 +1039,7 @@ export default function App() {
                 );
               }}
             </LiveFrame>
+            {chartInDeck && activeView?.result && <TelemetryDeck curve={activeView.result.curve} distanceM={draft.setup.event.distanceM} ghosts={activeView.ghosts} estLabel={basisLabel(activeView.result)} onSeekTime={seekTime} />}
           </div>
           <aside className={`rail ${railOpen ? 'open' : ''}`} aria-label="Analysis panel">
             <button className="landscape-only micro min-h-11 items-center justify-end gap-1 border-b border-line px-4 !text-ink" onClick={() => setRailOpen(false)} aria-label="Close panel">
@@ -968,8 +1054,8 @@ export default function App() {
                 { value: 'results', label: 'Results', badge: views.some((v) => v.comparison?.isNewPR && !v.savedRun && v.athlete) ? <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-ahead align-middle" /> : undefined },
               ]}
             />
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <div className="micro truncate px-4 pt-2 !normal-case !tracking-normal" title={source.name}>
+            <div key={tab} className="rail-scroll min-h-0 flex-1 overflow-y-auto">
+              <div className="truncate px-4 pt-3 text-[11px] text-muted" title={source.name}>
                 {source.name} · {source.fileFps.toFixed(source.fileFps % 1 ? 2 : 0)} fps · {source.timingMode === 'pts-table' ? 'frame times from file' : source.timingMode === 'synthetic' ? 'synthetic demo' : 'frame times measured'}
               </div>
               {tab === 'analyse' && (
@@ -989,7 +1075,13 @@ export default function App() {
                   onAddAnchor={addAnchor}
                   anchorDist={anchorDist}
                   setAnchorDist={setAnchorDist}
-                  openSquad={() => setModal('squad')}
+                  openSquad={() => openSquad()}
+                  steps={[
+                    { label: 'Clip', done: draft.setup.slowMoAnswered && draft.setup.cameraAnswered !== false },
+                    { label: 'Mark', done: activeRunner?.startFrame != null && activeRunner.finishFrame != null },
+                    { label: 'Lines', done: (['start', 'finish'] as const).every((role) => draft.calibration.some((l) => l.role === role && (hasFar(l) || !pan))) },
+                    { label: 'Track', done: !!activeTrack },
+                  ]}
                   next={progress ? null : nextStep(draft.setup, activeRunner, draft.calibration, !!activeTrack)}
                 />
               )}
@@ -1046,10 +1138,13 @@ export default function App() {
               {tab === 'ghosts' && (
                 <GhostPanel
                   draft={draft}
-                  options={ghostOptions}
-                  choice={ghostChoice}
-                  setChoice={setGhostChoice}
-                  resolvedKey={resolvedGhostKey}
+                  options={options}
+                  choices={ghostChoices}
+                  setChoices={setGhostChoices}
+                  labels={chosenGhosts.map((g) => g?.label ?? null)}
+                  targetText={targetText}
+                  setTargetText={setTargetText}
+                  target={target}
                   ghostsOn={ghostsOn}
                   setGhostsOn={setGhostsOn}
                   opacity={opacity}
@@ -1066,47 +1161,15 @@ export default function App() {
                   notice={ghostNotice}
                 />
               )}
-              {tab === 'results' && <ResultsPanel draft={draft} views={views} onSave={onSave} busy={busy} />}
+              {tab === 'results' && <ResultsPanel draft={draft} views={views} onSave={onSave} busy={busy} chartInDeck={chartInDeck} onSeekTime={seekTime} onPatch={patchExtras} onContact={markContact} onChanged={refreshSquad} />}
             </div>
           </aside>
         </div>
+        </LiveContext.Provider>
       )}
 
-      {modal === 'squad' && <SquadDialog athletes={squad.athletes} prs={squad.prs} runs={squad.runs} onClose={() => setModal(null)} onChanged={() => void squad.refresh()} />}
-      {modal === 'guide' && <FilmingGuide onClose={() => setModal(null)} />}
+      {modal === 'squad' && <SquadDialog athletes={squad.athletes} prs={squad.prs} runs={squad.runs} page={athletePage} setPage={setAthletePage} onClose={() => setModal(null)} onChanged={refreshSquad} />}
+      {modal === 'guide' && <HelpDialog onClose={() => setModal(null)} />}
     </div>
-  );
-}
-
-function EmptyState({ loading, onOpen, onDemo, onGuide, onSquad, athletes }: { loading: string | null; onOpen: () => void; onDemo: () => void; onGuide: () => void; onSquad: () => void; athletes: number }) {
-  return (
-    <main className="flex flex-1 items-center justify-center overflow-auto p-6">
-      <div className="max-w-md text-center">
-        <h1 className="mb-2 text-2xl font-semibold tracking-tight">Time a rep. Race the ghost.</h1>
-        <p className="mb-6 text-sm text-muted">
-          Load a side-on video of a sprint. Mark the start and finish frames to get the time with its uncertainty, then race any later rep against the PR. Everything stays on this device.
-        </p>
-        {loading ? (
-          <p className="text-sm text-ghost1">{loading}</p>
-        ) : (
-          <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
-            <Button variant="primary" onClick={onOpen}>
-              <FolderOpen size={16} /> Open a video
-            </Button>
-            <Button onClick={onDemo} data-testid="load-demo">
-              <PlayCircle size={16} /> Load demo
-            </Button>
-          </div>
-        )}
-        <div className="mt-6 flex justify-center gap-4 text-xs text-muted">
-          <button className="underline-offset-2 hover:text-ink hover:underline" onClick={onGuide}>
-            How to film
-          </button>
-          <button className="underline-offset-2 hover:text-ink hover:underline" onClick={onSquad}>
-            {athletes ? `Squad (${athletes})` : 'Set up your squad'}
-          </button>
-        </div>
-      </div>
-    </main>
   );
 }

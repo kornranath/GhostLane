@@ -19,7 +19,7 @@ interface Outcome {
   scene: SyntheticScene;
   tracking: TrackingData;
   run: MeasuredRun;
-  markedAt: (frame: number) => MeasuredRun | null;
+  markedAt: (finish: number, start?: number) => MeasuredRun | null;
 }
 
 async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDistances: number[]): Promise<Outcome> {
@@ -81,7 +81,7 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
   };
   const run = measureRun(input);
   if (!run) throw new Error('measureRun returned null');
-  return { scene, tracking, run, markedAt: (frame: number) => measureRun({ ...input, finishFrame: frame }) };
+  return { scene, tracking, run, markedAt: (finish: number, start = startFrame) => measureRun({ ...input, startFrame: start, finishFrame: finish }) };
 }
 
 const truthSplit = (sc: SyntheticScene, d: number) => modelTimeAtDistance(sc.runners[0].model, 'blocks', d);
@@ -125,6 +125,15 @@ describe('M3 targets: panning 100 m @ 60 fps (lines at 0, 30, 60, 100 m)', () =>
     expect(out.run.warnings.join(' ')).not.toMatch(/marked finish frame/);
     // One second early: about 10 m short of the line, with nobody seen crossing near the mark.
     expect(out.markedAt(out.scene.runners[0].finishFrame - 60)?.warnings.join(' ')).toMatch(wrong);
+  });
+
+  it('says so when the start is marked before the runner moves', () => {
+    const A = out.scene.runners[0];
+    expect(out.run.startMarkEarlyS).toBeNull();
+    const early = out.markedAt(A.finishFrame, A.startFrame - 48)!; // 0.8 s
+    expect(early.startMarkEarlyS).toBeGreaterThan(0.5);
+    expect(early.startMarkEarlyS).toBeLessThan(1.1);
+    expect(early.warnings[0]).toMatch(/only starts moving about [\d.]+ s after the marked start, near #\d+/);
   });
 
   it('10 m splits within 0.05 s', () => {

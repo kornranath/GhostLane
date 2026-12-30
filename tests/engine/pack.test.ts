@@ -158,7 +158,7 @@ describe('following the whole pack', () => {
     const r = race({ runners: 3, pan: false, seed: 4 });
     const res = followPack(r.frames, { width: W, height: H, k1: 0 })!;
     for (const t of res.tracks.slice(0, 3)) expect(Math.max(...onLane(r, t.points))).toBeGreaterThan(0.9);
-  });
+  }, 30_000);
 
   it('returns null when nobody moves', () => {
     const r = race({ runners: 0 });

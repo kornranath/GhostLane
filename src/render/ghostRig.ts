@@ -28,12 +28,15 @@ export interface PaceLineDraw {
   heightM: number;
   /** Clock and speed are shown at the top of the stage and would cover the label: it stays below them. */
   underHud?: boolean;
+  /** Several ghosts: their labels lie above each other, so that they can be read when the ghosts are close together. */
+  row?: number;
+  rows?: number;
 }
 
 const POSTURE = 0.9;
 
 /** Where the readouts at the top end, CSS px (App.tsx: hud-clock, speed); on narrow screens (Tailwind's max-sm) the clock is one row. */
-const HUD_BOTTOM = 68;
+const HUD_BOTTOM = 80;
 const HUD_BOTTOM_NARROW = 50;
 const NARROW = 640;
 
@@ -47,6 +50,7 @@ function hexA(hex: string, a: number): string {
 
 const LABEL_FONT = '600 12px ui-monospace, "JetBrains Mono", Menlo, monospace';
 const LABEL_H = 24;
+const ROW_H = LABEL_H + 4;
 
 /** Small pictures of labels, by what they show. */
 const sprites = new Map<string, HTMLCanvasElement>();
@@ -89,14 +93,13 @@ function pillWidth(ctx: CanvasRenderingContext2D, label: string, gap: string | n
 
 function drawPill(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, g: PaceLineDraw, gap: string | null) {
   const edge = g.gapColor ?? g.color;
-  drawSprite(ctx, `pill|${w}|${g.label}|${gap}|${edge}`, w, LABEL_H, x, y, (c) => {
+  drawSprite(ctx, `pill|${w}|${g.label}|${gap}|${edge}|${g.color}`, w, LABEL_H, x, y, (c) => {
     c.font = LABEL_FONT;
     c.fillStyle = 'rgba(8,10,15,0.82)';
-    roundRect(c, 0, 0, w, LABEL_H, 12);
+    roundRect(c, 0, 0, w, LABEL_H, 3);
     c.fill();
-    c.strokeStyle = edge;
-    c.lineWidth = 1.5;
-    c.stroke();
+    c.fillStyle = g.color;
+    c.fillRect(0, 0, 3, LABEL_H);
     c.textBaseline = 'middle';
     c.fillStyle = '#F3F6FC';
     c.fillText(g.label, 9, LABEL_H / 2 + 0.5);
@@ -160,34 +163,32 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
     ctx.fill();
   }
 
-  // Glowing line across the lane (extended a little beyond the lane edges).
-  const ex = { x: f.x - n.x, y: f.y - n.y };
-  const n2 = { x: n.x - ex.x * 0.35, y: n.y - ex.y * 0.35 };
-  const f2 = { x: f.x + ex.x * 0.35, y: f.y + ex.y * 0.35 };
-  ctx.lineCap = 'round';
+  // Glowing line across the lane, from edge to edge and no further: beyond them it looks like the neighbour's ghost too.
+  ctx.lineCap = 'butt';
   ctx.shadowColor = g.color;
   ctx.shadowBlur = 14;
   ctx.strokeStyle = hexA(g.color, 0.9);
   ctx.lineWidth = Math.max(3, beamW * 0.5);
   ctx.beginPath();
-  ctx.moveTo(n2.x, n2.y);
-  ctx.lineTo(f2.x, f2.y);
+  ctx.moveTo(n.x, n.y);
+  ctx.lineTo(f.x, f.y);
   ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.strokeStyle = '#ffffff';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(n2.x, n2.y);
-  ctx.lineTo(f2.x, f2.y);
+  ctx.moveTo(n.x, n.y);
+  ctx.lineTo(f.x, f.y);
   ctx.stroke();
 
   // Pill: kept inside the picture, and faded out as its ghost leaves it.
   const alpha = g.opacity * (post ? pillOpacity : smoothstep(-20, 0, Math.min(b.x, W - b.x)));
   if (alpha > 0) {
     const pw = pillWidth(ctx, g.label, g.gapText);
-    const top = !g.underHud ? 4 : W < NARROW ? HUD_BOTTOM_NARROW : HUD_BOTTOM;
+    const row = g.row ?? 0;
+    const top = (!g.underHud ? 4 : W < NARROW ? HUD_BOTTOM_NARROW : HUD_BOTTOM) + ((g.rows ?? 1) - 1) * ROW_H;
     ctx.globalAlpha = alpha;
-    drawPill(ctx, softClamp(b.x - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20), pw, g, g.gapText);
+    drawPill(ctx, softClamp(b.x - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20) - row * ROW_H, pw, g, g.gapText);
   }
   ctx.restore();
   return { onScreen };
@@ -196,7 +197,8 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
 /** The ghost is out of shot: an arrow at the edge pointing to it, with the gap. */
 export function drawEdgeArrow(ctx: CanvasRenderingContext2D, view: ViewTransform, edge: EdgeArrow, g: PaceLineDraw) {
   if (g.opacity <= 0) return;
-  const p = toScreen(view, edge);
+  const at = toScreen(view, edge);
+  const p = { x: at.x, y: at.y + (g.row ?? 0) * ROW_H };
   const W = ctx.canvas.clientWidth || ctx.canvas.width;
   ctx.save();
   ctx.globalAlpha = g.opacity;

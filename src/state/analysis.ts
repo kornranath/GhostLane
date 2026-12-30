@@ -26,6 +26,8 @@ export interface TrackedDetails {
   samples: { t: number; d: number }[];
   finishSuggestion: number | null;
   finishSubFrame: boolean;
+  /** What is wrong with the start or finish mark (also in the result's warnings). */
+  markWarnings: string[];
   /** Solved moving camera, for drawing on the track. Holds functions: recomputed, never stored. */
   trackCamera: GroundCamera | null;
   /** Where t = 0 lies in the video's time. */
@@ -192,6 +194,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
       samples: m.samples,
       finishSuggestion: m.finishSuggestion,
       finishSubFrame: m.finishSubFrame,
+      markWarnings: m.markWarnings,
       trackCamera: m.trackCamera,
       t0VideoS: m.t0VideoS,
       leansOnModel: m.splitLabel === 'model est.',
@@ -206,7 +209,7 @@ export interface SourceInfo {
   isDemo: boolean;
 }
 
-export function buildRun(id: string, athleteId: string, result: RunnerResult, setup: ClipSetup, src: SourceInfo): Run {
+export function buildRun(id: string, athleteId: string, result: RunnerResult, setup: ClipSetup, src: SourceInfo, extra: { steps?: number; reactionS?: number } = {}): Run {
   return {
     id,
     athleteId,
@@ -227,6 +230,8 @@ export function buildRun(id: string, athleteId: string, result: RunnerResult, se
       cameraMode: result.tracked?.cameraMode ?? 'fallback',
     },
     tags: [],
+    steps: extra.steps,
+    reactionS: extra.reactionS,
     isDemo: src.isDemo || undefined,
     schemaVersion: SCHEMA_VERSION,
     updatedAt: Date.now(),

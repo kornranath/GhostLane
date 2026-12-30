@@ -10,6 +10,8 @@ export interface GroundCamera {
   groundAt(x: number, y: number, t: number): { s: number; y: number } | null;
   /** See TrackCamera.toward. Without it, the direction to a ghost behind the camera is walked from the runner. */
   toward?(s: number, y: number, z: number, t: number): { x: number; y: number; z: number };
+  /** Where the runner's lane really lies, if that is known better than y = 0 ± half a lane (metres). */
+  lane?: { middleAt(t: number): number; widthAt(t: number): number };
 }
 
 export const HALF_LANE_M = 0.61;
@@ -57,10 +59,12 @@ export const smoothstep = (a: number, b: number, x: number): number => {
 };
 
 export function laneMarkAt(cam: GroundCamera, s: number, t: number): LaneMark | null {
-  const near = cam.project(s, -HALF_LANE_M, 0, t);
-  const far = cam.project(s, HALF_LANE_M, 0, t);
-  const base = cam.project(s, 0, 0, t);
-  const up = cam.project(s, 0, 1, t);
+  const y = cam.lane?.middleAt(t) ?? 0;
+  const half = cam.lane ? cam.lane.widthAt(t) / 2 : HALF_LANE_M;
+  const near = cam.project(s, y - half, 0, t);
+  const far = cam.project(s, y + half, 0, t);
+  const base = cam.project(s, y, 0, t);
+  const up = cam.project(s, y, 1, t);
   if (!near || !far || !base || !up) return null;
   return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y) };
 }

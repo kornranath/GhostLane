@@ -14,9 +14,10 @@ import { fitProjective1D, runnerRelativeDistance, sFromScreenX, solveCamera, typ
 import { buildTorsoSeries, mergeKeyframes, rejectOutliers, type KeyframeEdits, type TorsoSample, type TorsoSeries } from './keyframes';
 import { computeSplits, enforceMonotone, pchip, plausibilityFlags, runStats, sampleCurve, savitzkyGolay, splitDistances, type RunStats, type Split } from './kinematics';
 import { fitSprintModel, modelV } from './sprintModel';
-import { combineUncertainty, findCrossing, formatTimeWithUncertainty, localFrameInterval, type FormattedTime } from './timing';
-import { START_TORSO_M, START_TORSO_SIGMA_M, isStub, solveTrackCamera, type TorsoMark, type TrackCamera, type TrackCameraInput, type TrackCameraResult } from './trackCamera';
+import { combineUncertainty, findCrossing, formatTimeWithUncertainty, localFrameInterval, nearestIndex, type FormattedTime } from './timing';
+import { START_TORSO_M, START_TORSO_SIGMA_M, isStub, solveTrackCamera, type PaintedLane, type TorsoMark, type TrackCamera, type TrackCameraInput, type TrackCameraResult } from './trackCamera';
 import { I3 } from './cameraPath';
+import { shownClock } from './sampling';
 import { panAt, type PoseSample, type TrackingData } from './trackingPipeline';
 
 export type MappingKind = 'projective-lines' | 'camera-tripod' | 'camera-pan' | 'runner-relative';
@@ -58,6 +59,10 @@ export interface MeasuredRun {
   finishSuggestion: number | null;
   /** How far short of the finish line the runner is seen at the marked finish frame, when the mark cannot be right. */
   finishMarkShortM: number | null;
+  /** How long the runner stays put after the marked start, when the mark cannot be right. Real seconds. */
+  startMarkEarlyS: number | null;
+  /** What is wrong with the start or finish mark, in words. Also in `warnings`. */
+  markWarnings: string[];
   curve: CurvePoint[];
   /** Raw mapped samples (t since start, d), for the chart. */
   samples: { t: number; d: number }[];
@@ -87,11 +92,138 @@ const PRIOR_SHIFT_LIMIT_S = 0.03;
 
 export function measureRun(inp: MeasureInput): MeasuredRun | null {
   const run = measureBoth(inp);
-  if (run?.finishMarkShortM) {
-    const m = run.finishMarkShortM;
-    run.warnings.unshift(`At the marked finish frame the runner is about ${Math.abs(m).toFixed(1)} m ${m > 0 ? 'before' : 'past'} the finish line. Check the finish mark: the time and the ghost depend on it.`);
+  if (!run) return null;
+  if (inp.setup.event.startType !== 'flying' && run.mapping !== 'runner-relative') run.startMarkEarlyS = startMarkEarly(run.samples);
+  if (run.startMarkEarlyS) {
+    const moves = run.t0VideoS + run.startMarkEarlyS * inp.setup.slowMoFactor;
+    const near = inp.pts.findIndex((p) => p >= moves);
+    run.markWarnings.push(`The runner only starts moving about ${run.startMarkEarlyS.toFixed(1)} s after the marked start${near >= 0 ? `, near #${near}` : ''}. Check the start mark: the time and the ghost depend on it.`);
   }
+  if (run.finishMarkShortM) {
+    const m = run.finishMarkShortM;
+    run.markWarnings.push(`At the marked finish frame the runner is about ${Math.abs(m).toFixed(1)} m ${m > 0 ? 'before' : 'past'} the finish line. Check the finish mark: the time and the ghost depend on it.`);
+  }
+  run.warnings.unshift(...run.markWarnings);
   return run;
+}
+
+/** A tapped line this wide is one lane, tapped from edge to edge, m. */
+const ONE_LANE_M = [0.9, 1.6];
+
+/**
+ * The runner's lane from lines tapped across exactly one lane (any lane: they all lie side by side), as the camera sees it.
+ * The camera knows a place across the track to a few decimetres only, and a ghost drawn there stands on the line instead
+ * of in the lane.
+ */
+export function tappedLanes(lines: readonly CalibrationLine[], camera: Pick<TrackCamera, 'groundAt'>, timeOf: (frame: number | undefined) => number): { t: number; middleM: number; widthM: number }[] {
+  const lanes = lines.flatMap((l) => {
+    if (isStub(l)) return [];
+    const t = timeOf(l.frame);
+    const [a, b] = [l.near, l.far].map((p) => camera.groundAt(p.x, p.y, t));
+    const w = a && b ? Math.abs(b.y - a.y) : 0;
+    if (!a || !b || w < ONE_LANE_M[0] || w > ONE_LANE_M[1]) return [];
+    const y = (a.y + b.y) / 2;
+    return [{ t, middleM: y - w * Math.round(y / w), widthM: w }];
+  });
+  // Lines that disagree about where the lanes are were not tapped along lane edges.
+  const off = lanes.map((l) => l.middleM);
+  return Math.max(...off) - Math.min(...off) > 0.4 ? [] : lanes;
+}
+
+/** Near a tapped line its lane counts, further away the painted ones. Real seconds. */
+const TAP_FULL_S = 0.1;
+const TAP_NONE_S = 1.5;
+const PAINT_SMOOTH_S = 0.7;
+
+/** The runner's lane at every moment, for drawing; null if neither paint nor taps tell. */
+export function laneOnGround(
+  painted: PaintedLane | null,
+  tapped: readonly { t: number; middleM: number; widthM: number }[],
+  slowMo: number,
+  /** When the picture shown at a video time was taken: the lane must stand still while a picture is repeated. */
+  takenAt: (t: number) => number = (t) => t,
+): { middleAt(t: number): number; widthAt(t: number): number } | null {
+  if (!painted?.seen.length && !tapped.length) return null;
+  const average = (from: readonly { t: number; v: number }[], half: number, t: number) => {
+    let w = 0;
+    let s = 0;
+    for (const p of from) {
+      const u = Math.abs(p.t - t) / half;
+      const k = u < 1 ? (1 - u ** 3) ** 3 : 0;
+      w += k;
+      s += k * p.v;
+    }
+    return w > 1e-6 ? s / w : from.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a)).v;
+  };
+  const middles = painted?.seen.map((p) => ({ t: p.t, v: p.middleM })) ?? [];
+  const mean = (k: 'middleM' | 'widthM') => tapped.reduce((s, l) => s + l[k], 0) / tapped.length;
+  const at = (k: 'middleM' | 'widthM', t: number) => {
+    const base = !painted?.seen.length ? mean(k) : k === 'widthM' ? painted.widthM : average(middles, PAINT_SMOOTH_S * slowMo, t);
+    let near = 0;
+    let sum = 0;
+    let most = 0;
+    for (const l of tapped) {
+      const u = Math.max(0, Math.min(1, (Math.abs(l.t - t) / slowMo - TAP_FULL_S) / (TAP_NONE_S - TAP_FULL_S)));
+      const w = 1 - u * u * (3 - 2 * u);
+      near += w;
+      sum += w * l[k];
+      most = Math.max(most, w);
+    }
+    return near > 0 ? (1 - most) * base + (most * sum) / near : base;
+  };
+  return { middleAt: (t) => at('middleM', takenAt(t)), widthAt: (t) => at('widthM', takenAt(t)) };
+}
+
+/** How long a runner may be carried on without being seen, and how far from the coach's mark they may then cross. Real seconds. */
+const CARRY_ON_S = 0.3;
+const CARRY_NEAR_S = 0.35;
+
+/**
+ * When a runner who is lost just before a line crosses it (t = 0: the coach's mark; real seconds). Blur, spectators and
+ * other finishers hide many runners in the last metre; until then their speed is well known, and it hardly changes in 0.3 s.
+ */
+export function carriedOn(seen: readonly { t: number; d: number }[], distanceM: number): { t: number; unseenS: number } | null {
+  const before = seen.filter((p) => p.t <= CARRY_NEAR_S);
+  const last = before[before.length - 1];
+  if (!last) return null;
+  const run = before.filter((p) => p.t >= last.t - 0.5);
+  // Seen past the line earlier on: not someone who is still on the way to it.
+  if (run.length < 5 || run.some((p) => p.d >= distanceM)) return null;
+  // Middle one of all slopes and offsets: one bad box does not change the speed.
+  const slopes: number[] = [];
+  for (let i = 0; i < run.length; i++) for (let j = i + 1; j < run.length; j++) if (run[j].t - run[i].t > 0.1) slopes.push((run[j].d - run[i].d) / (run[j].t - run[i].t));
+  if (slopes.length < 3) return null;
+  const v = median(slopes);
+  if (!(v > 2 && v < 13)) return null;
+  const t = median(run.map((p) => p.t + (distanceM - p.d) / v));
+  const unseenS = t - last.t;
+  return unseenS <= CARRY_ON_S && Math.abs(t) <= CARRY_NEAR_S ? { t, unseenS: Math.max(0, unseenS) } : null;
+}
+
+/** A start mark earlier than the first movement by less than this is not reported: noise and slow starters reach 0.2 s. */
+const START_EARLY_LIMIT_S = 0.4;
+
+/**
+ * How long the runner stays where they are after t = 0 (real seconds), or null if they set off as they should. From rest the
+ * first 3 m take about as long as the next 7 m, for fast and slow runners alike; standing still first adds to the former only.
+ */
+export function startMarkEarly(samples: readonly { t: number; d: number }[]): number | null {
+  // Crouched runners are placed up to 1.5 m off: count from where this one is seen waiting.
+  const waiting = samples.filter((p) => p.t >= -0.5 && p.t <= 0.3).map((p) => p.d);
+  const from = waiting.length >= 3 ? median(waiting) : START_TORSO_M;
+  const run = samples.filter((p) => p.t >= 0);
+  // Middle of three readings, so that one bad box is not taken for running.
+  const smooth = run.map((p, i) => ({ t: p.t, d: i && i < run.length - 1 ? median([run[i - 1].d, p.d, run[i + 1].d]) : p.d }));
+  const reaches = (d: number): number | null => {
+    const i = smooth.findIndex((p) => p.d >= from + d);
+    if (i < 1) return null;
+    const [a, b] = [smooth[i - 1], smooth[i]];
+    return a.t + ((from + d - a.d) / (b.d - a.d)) * (b.t - a.t);
+  };
+  const [t3, t10] = [reaches(3), reaches(10)];
+  if (t3 === null || t10 === null) return null;
+  const early = t3 - 0.95 * (t10 - t3);
+  return early > START_EARLY_LIMIT_S ? early : null;
 }
 
 function measureBoth(inp: MeasureInput): MeasuredRun | null {
@@ -128,6 +260,13 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   let series = all;
   const vt = (f: number) => inp.frameTime(f);
   const frameMid = (f: number) => 0.5 * (vt(Math.max(0, f - 1)) + vt(f));
+  // Marked events are timed like the track: by when the pictures were taken, halfway between the marked one and the one before.
+  const clock = shownClock(tracking.poses.map((p) => p.frame), pts, new Set(tracking.repeated));
+  const eventAt = (f: number) => {
+    if (!tracking.repeated.length) return frameMid(f);
+    const shown = clock.pictureOf(f);
+    return 0.5 * (clock.time(clock.pictureOf(Math.max(0, shown - 1))) + clock.time(shown));
+  };
   const panOf = (tVideo: number) => (tracking.panStatus === 'tripod' ? 0 : panAt(tracking.pans, tVideo).pan);
 
   // ---------- Anchors ----------
@@ -218,11 +357,27 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   // ---------- Events ----------
   // Where the runner was on each analysed frame: placed by the frame's own camera, timed by when it was taken.
   const seen = merged.map((s) => ({ t: s.tc, d: sOf(s.t) }));
+  /** One frame as captured, real seconds: 25 fps footage stored at 30 fps repeats every sixth, so its frames last longer. */
+  const frameS = (n: number) => {
+    const from = Math.max(0, n - 15);
+    const to = Math.min(pts.length - 1, n + 15);
+    const twice = tracking.repeated.filter((f) => f > from && f <= to && f > tracking.framesAnalysed[0]).length;
+    const covered = Math.max(0, to - Math.max(from, tracking.framesAnalysed[0] ?? 0));
+    return (localFrameInterval(pts, n) / slow) * (twice >= 3 && twice < covered ? covered / (covered - twice) : 1);
+  };
+  /** Real seconds the runner was carried on, unseen, to reach the line (0: seen on both sides of it). */
+  let finishUnseenS = 0;
   const crossingTime = (distanceM: number, nearFrame: number): number | null => {
     const tn = vt(nearFrame);
-    const near = seen.filter((p) => Math.abs(p.t - tn) <= 0.35 * slow);
-    if (near.length < 2) return null;
-    const c = findCrossing(near.map((p) => ({ t: p.t, a: p.d - distanceM })));
+    // Look a little further than a crossing may lie from the mark: with a gap at the line, one side of it is further away.
+    const near = seen.filter((p) => Math.abs(p.t - tn) <= 0.7 * slow);
+    const found = near.length < 2 ? null : findCrossing(near.map((p) => ({ t: p.t, a: p.d - distanceM })));
+    const c = found !== null && Math.abs(found - tn) <= 0.35 * slow ? found : null;
+    if (c === null && mapping !== 'runner-relative') {
+      const on = carriedOn(seen.map((p) => ({ t: (p.t - tn) / slow, d: p.d })), distanceM);
+      if (on && nearFrame === inp.finishFrame) finishUnseenS = on.unseenS;
+      return on && tn + on.t * slow;
+    }
     if (c === null || !ground || mapping !== 'camera-pan') return c;
     // Real boxes jitter by several pixels: over ±0.2 s the speed is constant, so use a line through all of them.
     const local = near.filter((p) => Math.abs(p.t - c) <= 0.2 * slow).map((p) => ({ t: p.t - c, d: p.d - distanceM }));
@@ -237,7 +392,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   if (st === 'flying') {
     const c = crossingTime(0, inp.startFrame);
     t0 = c ?? t0Guess;
-  } else t0 = t0Guess;
+  } else t0 = eventAt(inp.startFrame);
   const cF = crossingTime(D, inp.finishFrame);
   const finishSubFrame = cF !== null && !!lineFor(D);
   let finishMarkShortM: number | null = null;
@@ -251,7 +406,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
       if (Math.abs(short) > Math.max(1, 2 * median(near.map((s) => sigmaS?.(s) ?? 0)))) finishMarkShortM = short;
     }
   }
-  const tF = cF ?? frameMid(inp.finishFrame);
+  const tF = cF ?? eventAt(inp.finishFrame);
   const T = (tF - t0) / slow;
   if (!(T > 0)) return null;
   const finishSuggestion = cF !== null ? pts.findIndex((p) => p >= cF) : null;
@@ -334,7 +489,8 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   if (flags.length) conf = Math.min(conf, 0);
   const confidence: Confidence = conf === 2 ? 'high' : conf === 1 ? 'medium' : 'low';
 
-  const unc = combineUncertainty(localFrameInterval(pts, inp.startFrame) / slow, localFrameInterval(pts, inp.finishFrame) / slow);
+  // Carried on to the line at a speed known to about a tenth: that part of the time is less sure.
+  const unc = Math.hypot(combineUncertainty(frameS(inp.startFrame), frameS(inp.finishFrame)), 0.1 * finishUnseenS);
   return {
     method: 'tracked',
     mapping,
@@ -346,6 +502,8 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     finishVideoS: tF,
     finishSubFrame,
     finishMarkShortM,
+    startMarkEarlyS: null,
+    markWarnings: [],
     finishSuggestion: finishSuggestion !== null && finishSuggestion >= 0 ? finishSuggestion : null,
     curve,
     samples: raw,
@@ -355,7 +513,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     anchorTimes,
     confidence,
     camera,
-    trackCamera: ground?.camera ?? null,
+    trackCamera: ground && { ...ground.camera, lane: laneOnGround(ground.paintedLane, tappedLanes(lines, ground.camera, (f) => vt(f ?? inp.startFrame)), slow, (t) => (tracking.repeated.length ? clock.time(nearestIndex(pts, t)) : t)) ?? undefined },
     solve,
     trackCoverage,
     distanceSigmaM,

@@ -1,4 +1,4 @@
-import { AlertTriangle, Crosshair, Flag, Plus, Trash2, UserPlus } from 'lucide-react';
+import { AlertTriangle, Check, Crosshair, Flag, Plus, Trash2, UserPlus } from 'lucide-react';
 import type { AnalysisDraft, Athlete, CameraPosition, ClipSetup, RunnerDraft, StartType } from '../types';
 import { SLOWMO_REALTIME_THRESHOLD_FPS } from '../engine/timing';
 import type { TimingMode } from '../sources/FrameSource';
@@ -34,6 +34,8 @@ interface Props {
   openSquad: () => void;
   /** The one thing to do next, or null. */
   next: string | null;
+  /** What is done, in order. */
+  steps: { label: string; done: boolean }[];
 }
 
 export function AnalysePanel(p: Props) {
@@ -51,12 +53,28 @@ export function AnalysePanel(p: Props) {
 
   return (
     <div>
-      {p.next && (
-        <p className="mx-4 mt-3 rounded-md border border-ghost1/40 bg-ghost1/10 p-2 text-xs" data-testid="next-step">
-          <span className="font-semibold text-ghost1">Next:</span> {p.next}
-        </p>
-      )}
-      <Section title="1 · Clip setup">
+      <div className="border-b border-line px-4 pb-4 pt-3">
+        <ol className="flex gap-1" aria-label="Progress">
+          {p.steps.map((s, i) => {
+            const now = !s.done && p.steps.slice(0, i).every((x) => x.done);
+            return (
+              <li key={s.label} className="flex-1" aria-current={now ? 'step' : undefined}>
+                <span className={`block h-1.5 -skew-x-12 ${s.done ? 'bg-ahead' : now ? 'bg-ghost1' : 'bg-line'}`} />
+                <span className={`mt-1.5 flex items-center gap-1 text-[11px] ${s.done || now ? 'text-ink' : 'text-muted'}`}>
+                  {s.label}
+                  {s.done && <Check size={12} className="text-ahead" aria-label="done" />}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+        {p.next && (
+          <p className="mt-3 text-sm" data-testid="next-step">
+            <span className="font-semibold text-ghost1">Next:</span> {p.next}
+          </p>
+        )}
+      </div>
+      <Section title="Clip">
         <Field label="Event">
           <div className="flex gap-2">
             <select
@@ -201,7 +219,7 @@ export function AnalysePanel(p: Props) {
             <button
               aria-label={`Select runner ${i + 1}`}
               onClick={() => p.setActiveRunner(i)}
-              className={`num flex h-9 w-9 shrink-0 items-center justify-center rounded text-xs font-bold ${i === p.activeRunner ? 'bg-ghost1 text-bg' : 'bg-panel2 text-muted'}`}
+              className={`num flex h-9 w-9 shrink-0 items-center justify-center rounded text-xs font-bold ${i === p.activeRunner ? 'bg-ghost1 text-on1' : 'bg-panel2 text-muted'}`}
             >
               {i + 1}
             </button>
@@ -231,7 +249,7 @@ export function AnalysePanel(p: Props) {
       </Section>
 
       {runner && (
-        <Section title={`2 · Mark · runner ${p.activeRunner + 1}`}>
+        <Section title={`Mark runner ${p.activeRunner + 1}`}>
           {runner.suggested && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-ghost2/40 bg-ghost2/10 p-2 text-xs text-ghost2">
               <span>Start and finish are suggestions. Step through and confirm or re-mark.</span>

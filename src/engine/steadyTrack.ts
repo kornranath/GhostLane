@@ -25,8 +25,12 @@ export interface SteadyView {
 }
 
 export interface SteadyTrack {
-  /** Null outside the tracked stretch. */
-  at(t: number): SteadyView | null;
+  /**
+   * Null outside the tracked stretch.
+   * @param t       time of the frame shown (its camera)
+   * @param taken   when its picture was taken; differs from t in footage with repeated frames
+   */
+  at(t: number, taken?: number): SteadyView | null;
 }
 
 /** Half-width of the fit, real seconds: a little over one stride, so that arms and legs average out. */
@@ -120,6 +124,8 @@ export interface SteadyInput {
   points: readonly TrackPoint[];
   edits: KeyframeEdits;
   frameTime: (frame: number) => number;
+  /** When a frame's picture was taken (default: frameTime). */
+  takenAt?: (frame: number) => number;
   /** Camera path the points were tracked with; empty when it stood still or is not known. */
   poses: readonly PoseSample[];
   k1: number;
@@ -167,21 +173,21 @@ export function steadyTrack(inp: SteadyInput): SteadyTrack | null {
   const manual = new Map(inp.edits.manual.map((m) => [m.frame, m]));
   const boxes = inp.points.filter((p) => !deleted.has(p.frame)).sort((a, b) => a.t - b.t);
   const torsos = [
-    ...boxes.filter((p) => !manual.has(p.frame)).map((p) => ({ t: p.t, ...p.torso, w: 1 })),
-    ...inp.edits.manual.map((m) => ({ t: inp.frameTime(m.frame), x: m.x, y: m.y, w: MANUAL_WEIGHT })),
+    ...boxes.filter((p) => !manual.has(p.frame)).map((p) => ({ t: p.t, tc: p.tc ?? p.t, ...p.torso, w: 1 })),
+    ...inp.edits.manual.map((m) => ({ t: inp.frameTime(m.frame), tc: (inp.takenAt ?? inp.frameTime)(m.frame), x: m.x, y: m.y, w: MANUAL_WEIGHT })),
   ].sort((a, b) => a.t - b.t);
   if (torsos.length < 2) return null;
 
   const half = (inp.unknownCamera && !ref ? HALF_WIDTH_UNKNOWN_CAMERA_S : HALF_WIDTH_S) * slowMo;
   const make = (t: number[], y: number[], w: number[], quadratic: boolean) => smoother(t, y, w, half, quadratic);
-  const tt = torsos.map((p) => p.t);
+  const tt = torsos.map((p) => p.tc);
   const td = torsos.map((p) => into(p.x, p.y, p.t));
   const tw = torsos.map((p) => p.w);
   const torsoA = make(tt, td.map((d) => d[0]), tw, true);
   const torsoE = make(tt, td.map((d) => d[1]), tw, true);
   let boxOf: ((t: number) => { a: number; e: number; w: number; h: number }) | null = null;
   if (boxes.length >= 2) {
-    const bt = boxes.map((p) => p.t);
+    const bt = boxes.map((p) => p.tc ?? p.t);
     const bd = boxes.map((p) => into(p.box.x + p.box.w / 2, p.box.y + p.box.h / 2, p.t));
     const one = boxes.map(() => 1);
     const a = make(bt, bd.map((d) => d[0]), one, true);
@@ -193,7 +199,7 @@ export function steadyTrack(inp: SteadyInput): SteadyTrack | null {
 
   const t0 = tt[0];
   const t1 = tt[tt.length - 1];
-  const tb = boxes.map((p) => p.t);
+  const tb = boxes.map((p) => p.tc ?? p.t);
   const full = SEEN_FULL_S * slowMo;
   const none = SEEN_NONE_S * slowMo;
   const near = (times: readonly number[], t: number) => {
@@ -203,7 +209,8 @@ export function steadyTrack(inp: SteadyInput): SteadyTrack | null {
     return 1 - u * u * (3 - 2 * u);
   };
   return {
-    at(t) {
+    at(shown, taken = shown) {
+      const t = taken;
       if (t < t0 - none || t > t1 + none) return null;
       const seen = near(tt, t);
       const boxSeen = near(tb, t);
@@ -211,11 +218,11 @@ export function steadyTrack(inp: SteadyInput): SteadyTrack | null {
       const te = Math.max(t0, Math.min(t1, t));
       const ds = 0.04 * slowMo * (t > t1 ? -1 : 1);
       const on = (f: (t: number) => number) => (te === t ? f(t) : f(te) + ((f(te + ds) - f(te)) / ds) * (t - te));
-      const torso = back(on(torsoA), on(torsoE), t);
+      const torso = back(on(torsoA), on(torsoE), shown);
       if (!torso) return null;
       const b = boxOf && boxSeen > 0 ? { p: boxOf(te), q: boxOf(te + ds) } : null;
-      const c = b && back(b.p.a + ((b.q.a - b.p.a) / ds) * (t - te), b.p.e + ((b.q.e - b.p.e) / ds) * (t - te), t);
-      const k = scale(t);
+      const c = b && back(b.p.a + ((b.q.a - b.p.a) / ds) * (t - te), b.p.e + ((b.q.e - b.p.e) / ds) * (t - te), shown);
+      const k = scale(shown);
       return { torso, seen, boxSeen, box: b && c ? { x: c.x - (b.p.w * k) / 2, y: c.y - (b.p.h * k) / 2, w: b.p.w * k, h: b.p.h * k } : null };
     },
   };

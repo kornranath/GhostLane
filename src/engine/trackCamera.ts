@@ -50,6 +50,8 @@ export interface TrackCamera {
   /** Track distance of a runner whose torso is seen at a pixel. The runner is somewhere above the middle of the
    *  lane at any height (a crouched start works too); heightM only settles views almost straight down the track. */
   distanceOf(x: number, y: number, t: number, heightM: number): number;
+  /** Where the runner's lane lies, for drawing, if known better than y = 0 ± half a lane (see render/groundGhost). */
+  lane?: { middleAt(t: number): number; widthAt(t: number): number };
 }
 
 export interface TrackCameraPoint {
@@ -96,6 +98,12 @@ export interface TrackCameraInput {
   others?: readonly (readonly { t: number; x: number; y: number }[])[];
 }
 
+/** The runner's lane as painted: where its middle lies across the track, by the time of the picture it was seen in. */
+export interface PaintedLane {
+  widthM: number;
+  seen: { t: number; middleM: number }[];
+}
+
 export interface TrackCameraResult {
   camera: TrackCamera;
   s0: number;
@@ -113,6 +121,9 @@ export interface TrackCameraResult {
   confidence: Confidence;
   /** Width of the painted lanes the camera was fitted to, m; null when none were recognised. */
   laneWidthM: number | null;
+  /** The painted lane around the runner as this camera sees it, when there are lines but not enough to fit the camera to:
+   *  good enough to draw on (nearest lane), not to measure with. */
+  paintedLane: PaintedLane | null;
 }
 
 const TORSO_FRACTION = 0.63;
@@ -823,6 +834,23 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
   }
   const P = fit.params;
   const sol = build(P, R0);
+  /** Lines at a regular distance around the runner's own path, in most frames at the same place. */
+  const nearestLane = (): TrackCameraResult['paintedLane'] => {
+    const seen = alongTrack(sol);
+    let best: (PaintedLane & { spread: number }) | null = null;
+    // The scale sideways is only known to about a tenth: try the widths around the real ones.
+    for (const real of LANE_WIDTHS_M) for (const k of [0.92, 0.96, 1, 1.04, 1.08, 1.12]) {
+      const w = real * k;
+      const known = offsets(seen, w).flatMap((c, i) => (c === null ? [] : [{ t: marksSeen[i].t, middleM: c }]));
+      if (known.length < Math.max(6, 0.4 * seen.length)) continue;
+      // From picture to picture the lanes stay put; the wrong width makes them wander.
+      const steps = median(known.slice(1).map((k, i) => Math.abs(k.middleM - known[i].middleM)));
+      const mid = median(known.map((k) => k.middleM));
+      const spread = (steps + 0.2 * median(known.map((k) => Math.abs(k.middleM - mid)))) / (known.length / seen.length);
+      if (!best || spread < best.spread) best = { widthM: w, seen: known.map((k) => ({ ...k, middleM: k.middleM - w * Math.round(mid / w) })), spread };
+    }
+    return best && best.spread < 0.15 ? { widthM: best.widthM, seen: best.seen } : null;
+  };
   const cameraFor = (p: readonly number[]) => {
     const b = build(p, R0);
     return makeCamera(path, b.Rw, b.s0, b.L, b.h, dir, b.fix, k1, cx, cy);
@@ -876,6 +904,7 @@ export function solveTrackCamera(input: TrackCameraInput): TrackCameraResult | n
     sigmaS,
     focalScale: sol.fix.g,
     laneWidthM: laneM,
+    paintedLane: marksSeen.length ? nearestLane() : null,
     confidence: rank === 2 ? 'high' : rank === 1 ? 'medium' : 'low',
   };
 }

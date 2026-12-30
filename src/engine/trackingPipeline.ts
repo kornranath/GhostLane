@@ -20,6 +20,7 @@ import type { GrayImage } from './motion';
 import { poseAt } from './trackCamera';
 import { LaneGuide } from './laneGuide';
 import { findStripes, type Stripe } from './laneLines';
+import { firstMovement, type StillFrame } from './firstMovement';
 import { followPack, type PackFrame } from './pack';
 import { PackWatch } from './packSearch';
 import { median } from './numeric';
@@ -385,7 +386,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   const reaches = (done: readonly number[]) => done.length > 0 && pts[done[0]] <= pts[plan.frames[0]] + slack && pts[done[done.length - 1]] >= pts[plan.frames[plan.frames.length - 1]] - slack;
   if (prior?.pack.length && reaches(prior.framesAnalysed)) {
     const points = trackAt(prior.pack, seed);
-    if (points) return { ...prior, seed, points, startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo), createdAt: Date.now() };
+    if (points) return { ...prior, seed, points, startSuggestion: await suggestStart(input, prior, points, prior.pack), createdAt: Date.now() };
   }
 
   // The tapped person first, so a bad tap is reported at once rather than after the camera pass.
@@ -494,7 +495,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     panStatus: camera.status,
     panSpreadRad: camera.spreadRad,
     panCoverage: camera.coverage,
-    startSuggestion: input.startType === 'flying' ? null : suggestFirstMovement(points, pts, input.startFrame, input.slowMo),
+    startSuggestion: await suggestStart(input, camera, points, chosen ? pack : []),
     createdAt: Date.now(),
     slowMo: input.slowMo,
     cameraKind: input.cameraKind,
@@ -573,8 +574,68 @@ async function followEverybody(
 
 const near = (b: Box, p: { x: number; y: number }) => p.x >= b.x - 0.35 * b.w && p.x <= b.x + 1.35 * b.w && p.y >= b.y - 0.2 * b.h && p.y <= b.y + 1.2 * b.h;
 
+/** Real seconds around the marked start in which the first movement is looked for. */
+const START_LOOK_S = 0.65;
+/** Nobody in a race starts to move this much later or earlier than the others do. Real seconds. */
+const START_APART_S = 0.15;
+
+/** Suggested first-movement frame: from the pictures around the marked start, or from the boxes where there are none. */
+export async function suggestStart(input: TrackingInput, camera: Pick<CameraMotion, 'poses' | 'k1' | 'repeated'>, points: readonly TrackPoint[], pack: readonly (readonly TrackPoint[])[] = []): Promise<number | null> {
+  if (input.startType === 'flying') return null;
+  const { pts, provider, slowMo, startFrame } = input;
+  const ds = input.grayDownscale;
+  const cx = input.widthFull / 2;
+  const cy = (input.heightFull ?? (input.widthFull * 9) / 16) / 2;
+  const real = (f: number) => (pts[f] - pts[startFrame]) / slowMo;
+  // Where they crouch: their first boxes, seen from the marked frame. In the first tenths they hardly leave the spot.
+  const place = (track: readonly TrackPoint[]): Box | null => {
+    const early = track.filter((p) => Math.abs(real(p.frame)) <= START_LOOK_S - 0.1).slice(0, 7);
+    if (!early.length) return null;
+    const boxes = early.map((p) => {
+      const { map, zoom } = backgroundWarp(camera.poses, camera.k1, cx, cy, pts[p.frame], pts[startFrame]);
+      const c = map(p.box.x + p.box.w / 2, p.box.y + p.box.h / 2);
+      return { x: c.x, y: c.y, w: p.box.w * zoom, h: p.box.h * zoom };
+    });
+    const mid = (k: 'x' | 'y' | 'w' | 'h') => median(boxes.map((b) => b[k])) / ds;
+    return { x: mid('x') - mid('w') / 2, y: mid('y') - mid('h') / 2, w: mid('w'), h: mid('h') };
+  };
+  const own = place(points);
+  const others = pack.filter((t) => t[0] !== points[0]).map(place).filter((b): b is Box => b !== null);
+  if (!own && others.length < 3) return null;
+
+  const repeated = new Set(camera.repeated);
+  const frames: StillFrame[] = [];
+  let last = -Infinity;
+  for (let f = 0; f < pts.length; f++) {
+    if (Math.abs(real(f)) > START_LOOK_S || repeated.has(f)) continue;
+    // 60 pictures a second are plenty.
+    if (real(f) - last < 1 / 60 - 0.002) continue;
+    if (input.signal?.aborted) throw new TrackingCancelled('Tracking cancelled');
+    const gray = await provider.gray(f);
+    if (!gray) return suggestFirstMovement(points, pts, startFrame, slowMo);
+    if (provider.unavailable?.(f)) continue;
+    last = real(f);
+    const { map } = backgroundWarp(camera.poses, camera.k1, cx, cy, pts[startFrame], pts[f]);
+    frames.push({
+      frame: f,
+      t: real(f),
+      gray,
+      map: (x, y) => {
+        const q = map(x * ds, y * ds);
+        return { x: q.x / ds, y: q.y / ds };
+      },
+    });
+  }
+  const mine = own && firstMovement(frames, own);
+  const field = others.map((b) => firstMovement(frames, b)).filter((f): f is number => f !== null).sort((a, b) => a - b);
+  if (field.length < 3) return mine;
+  // Someone who is found late, already under way, gives a wrong answer or none: the others know better.
+  const usual = field[field.length >> 1];
+  return mine !== null && Math.abs(real(mine) - real(usual)) <= START_APART_S ? mine : usual;
+}
+
 /**
- * First visible movement: the first frame where the runner's box shape departs from the still "set"
+ * First visible movement, where no pictures can be had: the first frame where the runner's box shape departs from the still "set"
  * baseline by more than noise, for at least two consecutive analysed frames. Only a suggestion.
  */
 export function suggestFirstMovement(points: readonly TrackPoint[], pts: readonly number[], nearFrame: number, slowMo: number): number | null {

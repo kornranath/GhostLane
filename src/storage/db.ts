@@ -176,6 +176,26 @@ export async function approvePR(run: Run): Promise<PersonalRecord> {
   return pr;
 }
 
+/** Stores the records of a merged backup as they are, with their own dates. */
+export async function putMerged(write: { athletes: Athlete[]; runs: Run[]; prs: PersonalRecord[] }): Promise<void> {
+  const d = await db();
+  const tx = d.transaction(['athletes', 'runs', 'prs'], 'readwrite');
+  for (const a of write.athletes) void tx.objectStore('athletes').put(a);
+  for (const r of write.runs) void tx.objectStore('runs').put(r);
+  for (const p of write.prs) void tx.objectStore('prs').put(p);
+  await tx.done;
+}
+
+/** When the squad was last backed up (ms), or null. */
+export async function lastBackup(): Promise<number | null> {
+  const m = await (await db()).get('meta', 'lastBackup');
+  return typeof m?.value === 'number' ? m.value : null;
+}
+
+export async function noteBackup(): Promise<void> {
+  await (await db()).put('meta', { key: 'lastBackup', value: Date.now() });
+}
+
 // ---------------- Drafts ----------------
 
 export async function saveDraft(draft: AnalysisDraft): Promise<void> {

@@ -7,7 +7,7 @@ interface Props {
   playing: boolean;
   rate: number;
   timeLabel: string;
-  markers: { frame: number; color: string; label: string }[];
+  markers: { frame: number; color: string; label: string; small?: boolean }[];
   /** Tracked stretch of the clip, with the parts where the runner was not seen. */
   tracked?: { from: number; to: number; gaps: { from: number; to: number }[] } | null;
   onTogglePlay: () => void;
@@ -23,7 +23,24 @@ export function Transport({ frame, frameCount, playing, rate, timeLabel, markers
   const span = (from: number, to: number) => ({ left: `${(100 * from) / Math.max(1, max)}%`, width: `${(100 * (to - from)) / Math.max(1, max)}%` });
   return (
     <div className="transport border-t border-line bg-panel px-2 py-1.5">
-      <div className="relative mx-1 h-6">
+      <div className="relative mx-2 h-11">
+        {/* The clip as a bar: its tracked stretch, gaps in amber, and what has been played. */}
+        <div className="pointer-events-none absolute inset-x-0 top-1/2 h-2.5 -translate-y-1/2 -skew-x-12 overflow-hidden bg-line">
+          <span className="absolute inset-y-0 left-0 bg-muted/45" style={{ width: `${(100 * frame) / Math.max(1, max)}%` }} />
+          {tracked && (
+            <div className="absolute inset-x-0 bottom-0 h-1" data-testid="track-strip">
+              <span className="absolute h-1 bg-ghost1" title="Runner tracked" style={span(tracked.from, tracked.to)} />
+              {tracked.gaps.map((g) => (
+                <span key={g.from} className="absolute h-1 bg-ghost2" title="Runner not seen" style={span(g.from, g.to)} />
+              ))}
+            </div>
+          )}
+        </div>
+        {markers.map((m, i) => (
+          <span key={i} title={m.label} className={`pointer-events-none absolute w-0.5 -translate-x-1/2 ${m.small ? 'top-[18px] h-2' : 'top-1.5 h-8'}`} style={{ left: `${max ? (m.frame / max) * 100 : 0}%`, background: m.color }}>
+            {!m.small && <span className="absolute left-0 top-0 h-2 w-2" style={{ background: m.color, clipPath: 'polygon(0 0, 100% 50%, 0 100%)' }} />}
+          </span>
+        ))}
         <input
           type="range"
           min={0}
@@ -32,28 +49,14 @@ export function Transport({ frame, frameCount, playing, rate, timeLabel, markers
           value={frame}
           aria-label="Scrub frames"
           onChange={(e) => onSeek(Number(e.target.value))}
-          className="absolute inset-0 w-full"
+          // The middle of the handle, not its edge, is where the picture is.
+          className="scrub absolute -inset-x-[7px] w-[calc(100%+14px)]"
         />
-        {tracked && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1" data-testid="track-strip">
-            <span className="absolute h-1 bg-ghost1/70" title="Runner tracked" style={span(tracked.from, tracked.to)} />
-            {tracked.gaps.map((g) => (
-              <span key={g.from} className="absolute h-1 bg-ghost2" title="Runner not seen" style={span(g.from, g.to)} />
-            ))}
-          </div>
-        )}
-        {markers.map((m, i) => (
-          <span
-            key={i}
-            title={m.label}
-            className="pointer-events-none absolute top-0 h-6 w-0.5"
-            style={{ left: `calc(${max ? (m.frame / max) * 100 : 0}% )`, background: m.color }}
-          />
-        ))}
       </div>
-      <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1 max-sm:justify-between">
         <Buttons playing={playing} onTogglePlay={onTogglePlay} onStep={onStep} />
-        <div className="num ml-2 min-w-0 flex-1 truncate text-xs text-muted" data-testid="frame-label">
+        {/* On a phone it has a line of its own: beside the buttons only its first word fits. */}
+        <div className="num min-w-0 truncate text-xs text-muted max-sm:order-first max-sm:-mt-1 max-sm:w-full max-sm:px-1 max-sm:text-[11px] sm:ml-2 sm:flex-1" data-testid="frame-label">
           {timeLabel}
         </div>
         <select
@@ -86,7 +89,7 @@ const Buttons = memo(function Buttons({ playing, onTogglePlay, onStep }: Pick<Pr
       <button
         aria-label={playing ? 'Pause (Space)' : 'Play (Space)'}
         onClick={onTogglePlay}
-        className="flex h-11 w-11 items-center justify-center rounded-full bg-ink text-bg"
+        className="flex h-11 w-11 items-center justify-center rounded-full bg-ghost1 text-on1 transition hover:brightness-110 active:scale-95"
         data-testid="play"
       >
         {playing ? <Pause size={18} /> : <Play size={18} className="translate-x-px" />}
@@ -103,7 +106,7 @@ const Buttons = memo(function Buttons({ playing, onTogglePlay, onStep }: Pick<Pr
 
 function IconBtn({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button aria-label={label} title={label} onClick={onClick} className="flex h-11 w-11 items-center justify-center rounded-md text-ink hover:bg-white/5">
+    <button aria-label={label} title={label} onClick={onClick} className="flex h-11 w-11 items-center justify-center rounded-md text-ink hover:bg-tint">
       {children}
     </button>
   );

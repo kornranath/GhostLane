@@ -44,6 +44,7 @@ src/
     laneLines.ts  thin bright lines in a grey frame, one frame in 0.3 s (kept in TrackingData.stripes)
     motion.ts     older block-matching pan estimate (GrayImage, toGray; the 1D fallback path)
     ghost.ts      ghost sampling incl. pre-start/post-finish behaviour, distance and time gaps
+    compare.ts    this run against another: splits, gap along the race, phases, time from the gun (est.), steps
     pack.ts       follows EVERYBODY who runs, all at once (panning and still cameras). With the camera path every viewing
                   direction lies in one fixed frame; around the track's direction (found from the runners, no lines
                   needed; seen from low down only the constant body size tells it) a runner keeps one angle (the lane) and
@@ -61,6 +62,8 @@ src/
                   ground; fades into gaps. Measurement does not use it
     keyframes.ts  tracked points + coach edits (manual / deleted) → PCHIP torso series
     colour.ts     kit colour signature from RGBA pixels
+    firstMovement.ts first movement in the blocks from the pictures inside the runner's box (still to 1-2 grey levels, then
+                  tenfold within 3 frames); the boxes themselves tremble too much. suggestStart checks it against the whole field
     trackingPipeline.ts two passes: camera over the whole range in time order, then the whole pack outwards from the tap
                   (~15 Hz mid-race; every frame in the first second, the last 0.8 s and around the tap) → TrackingData (poses, k1, points of the
                   chosen runner, `pack` = everybody). trackAt picks the tapped one; another runner of the same clip
@@ -84,9 +87,13 @@ src/
                 VideoStage draws the picture itself (FrameSource.grab) and the overlay for that very frame in one go
   state/        analysis (pure: marks → time, ±, model curve; tracked results via measure; PR comparison; Run record);
                 lines (two-tap line placement, "what next" prompt); regrid (drafts made on a guessed frame grid);
-                demo (seed squad + PRs, demo drafts); useSquad (IndexedDB-backed squad hook)
+                demo (seed squad + PRs, demo drafts); ghosts (who may be raced, target times, up to 3); backup (JSON file,
+                merge: the newest updatedAt wins, nothing is deleted); exportRun (CSV, result picture); useSquad (IndexedDB-backed squad hook)
   components/   UI: VideoStage (zoom/pan/handles/loupe/seed tap/torso edit), Transport, AnalysePanel, TrackPanel,
-                LinesEditor, GhostPanel, ResultsPanel, SpeedChart, SquadDialog, FilmingGuide, ui primitives.
+                LinesEditor, GhostPanel, ResultsPanel (+ RunDetails: tags, wind, notes), SquadDialog (+ AthletePage: runs, progress,
+                leaderboard; backup), StartPage, HelpDialog (filming + shortcuts), theme (sunlight mode), ui primitives.
+                SpeedChart is plain SVG; TelemetryDeck shows it under the video on large screens (then not in Results).
+                live.ts: LiveContext carries the playhead to the charts, so that the panels are not redrawn while playing
                 App.tsx orchestrates session state, tracking runs + keyboard.
 scripts/        copy-mediapipe-wasm.mjs (predev/prebuild: node_modules → public/mediapipe/wasm, git-ignored)
 public/models/  efficientdet_lite0.tflite, pose_landmarker_lite.task (bundled; see README there)
@@ -135,6 +142,11 @@ The picture and everything drawn on it must come from the same frame. A `<video>
 React state one or more refreshes later, so an overlay drawn from state trembles against a panning picture. VideoStage
 therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoFrame: carries its own timestamp) and calls
 `overlayAt(thatFrame)`. Never position anything on the picture from the React `frame` state.
+- **25 fps footage stored at 30 fps repeats every sixth picture.** Whatever moves over the picture must pause with it: use
+  `shownClock` (engine/sampling.ts), never the frame's own time, for the ghost, the runner's mark and the lane. On the file's
+  times the ghost jumped 3.6 px (median) to 8 px against the runner; on the picture clock 0.2 to 0.6 px.
+- The ghost stands in the runner's lane and is exactly one lane wide (`laneOnGround` in measure.ts): the lane tapped at the
+  start and finish, the painted one in between, gliding from one to the other within 1.5 s.
 - Everything drawn is a pure function of the frame, smoothed over time beforehand, never from draw to draw: scrubbing
   back shows what playing showed. Raw detector boxes tremble by tens of pixels, so playback draws `steadyTrack`; editing
   shows the points themselves.
@@ -164,6 +176,9 @@ therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoF
 
 - **Lane not recognised:** when two readings of the lanes are within 2σ (`LANE_CLEAR`) the ghost stands on the foot-based ground,
   up to 0.9 m to the side of its runner. A foot reading trusted less (`FOOT_Z_SIGMA_M` 0.1) halves that but costs up to 0.16 s in the splits.
+- **Short taps:** a start or finish line tapped over one lane only (instead of as far as it can be seen) moves the time by up to 1.3
+  frames and bends the speed near the finish. Tap the two ends far apart.
+- **A shared camera error of up to 15 cm** shows as a false dip of about 5 % in everybody's speed (final broadcast clip, at 8 s).
 - **First second:** the ghost can be 0.3–0.6 m off a runner who is hard to see in the blocks.
 - **Results take about 1 s** (two full camera solves) after tracking, moving a line or a mark; the page stands still meanwhile.
 - **Runners who cannot be told apart:** a tap on someone hidden behind a neighbour can pick the neighbour; same-kit
@@ -194,7 +209,11 @@ therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoF
 | ghost 1 / 2 / 3 | `#00E5FF` / `#FFB800` / `#B388FF` |
 | ahead / behind | `#00E676` / `#FF3B5C` |
 
-Fonts: system-ui for UI; every number uses `.num` (ui-monospace / JetBrains Mono, `tabular-nums`).
+Fonts are bundled (@fontsource, OFL; no request leaves the app): Inter for text, Barlow Condensed italic (`.head`) for titles,
+JetBrains Mono for every number (`.num`, `tabular-nums`). Text on a ghost-1 surface is `text-on1`, hover is `bg-tint`.
+Sunlight mode = `data-theme="sun"` on `<html>`, remembered in localStorage; whatever lies on the video stays dark (`.on-video`).
+The three sunlight ghost colours pass the colour-blindness and contrast checks. The dark ones are the brief's: they pass those
+checks too but are lighter than the chart guideline likes, so ghosts are always named and dashed as well.
 Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 
 ## Deviations from the brief (all reported to the user)
@@ -259,13 +278,28 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 22. **Painted lanes are recognised in the picture** and place the runner sideways (not in the brief). Lanes may be 1.22 m or 1.067 m wide.
 23. **A finish mark that contradicts the track is reported** (`finishMarkShortM`): the solve without the sprint prior is asked, because
    the prior bends the camera until a wrong mark fits. It stays quiet within 1 m or 2σ.
+24. **A start mark well before the runner moves is reported** (`startMarkEarly`, from 0.4 s), next to the time. Marks that are off by
+   less are left to the first-movement suggestion.
+25. **A runner lost just before the finish is carried on to the line** at the speed of their last 0.5 s (`carriedOn`, at most 0.3 s;
+   a tenth of the unseen time is added to the ±). Without it the time silently fell back to the coach's frame.
+26. **|a| > 10 m/s² is not flagged in the first 0.5 s of a start** (limit there 15): the best really push that hard, and the warning
+   appeared on nearly every good run.
+27. **The ± uses the captured frame rate**: 25 fps footage stored at 30 fps repeats every sixth frame, one mark is then ±0.040, not ±0.033.
+28. **Time from the gun is an estimate** (Results): first-movement time plus the reaction the coach enters, or else a typical 0.16 s ±0.04.
+   Labelled est. and "not an official time"; never stored as the time of the run.
+29. **Steps** (not in the brief): the coach counts them or marks foot contacts (K); no automatic detection. Contacts stay in the draft.
+30. **The chart is our own SVG, not uPlot or canvas** (§ charts): playhead, pressing to seek and the gap plot needed little code.
+31. **A run approved as PR goes on racing the PR it beat** ("OLD PR"): against itself every gap is zero.
+32. **Several ghosts: the gaps are listed in the corner**, only the names stand on the track; full labels covered the runners.
+33. **Demo records are left out of backups.**
 
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
-| Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner, 5–6 moments |
+| Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner |
 |---|---|---|---|---|---|
-| Broadcast 100 m, 25 fps | 0.79 (0.79–0.85 across versions; **target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.10 s of the official laser splits (0.07 s from fresh tracking) | 1 of 40 on somebody else, 1 on nobody (3 wrong in an earlier version) |
-| Stand video 100 m, 29.97 fps | 0.95 | 10.83 ±0.05 | 10.85 ±0.07 by eye, same marks: not independent | no reference | 1 of 38 on somebody else |
+| Broadcast 100 m A, 25 fps | 0.81 (**target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.085 s of the official laser splits | 2 of 40 wrong, 3 lost |
+| Broadcast 100 m B, 25 fps stored at 30 | 0.92 | 9.72 ±0.06 | official 9.90; times count from first movement, so they read lower | no reference; gaps to other lanes match official results within about 0.01 s with full-width lines | 62 of 62 right |
+| Stand video 100 m, 29.97 fps | 0.94 | 10.82 ±0.05 (the lane-3 runner; the winner reads 10.66 ±0.05) | winner 10.63 ±0.3 by eye | no reference | 1 of 38 wrong |
 
 Coverage is the share of analysed frames with a reading. The broadcast clip misses its target, and the footage test fails on it:
 the detector does not recognise a crouched, blurred runner in the first 0.7 s, where every frame is analysed; a tighter

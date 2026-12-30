@@ -199,7 +199,8 @@ export function TrackPanel(p: Props) {
               {w}
             </div>
           ))}
-          {p.track.startSuggestion !== null && r.startFrame !== null && p.track.startSuggestion !== r.startFrame && (
+          {/* It looks only half a second around the mark: not to be trusted when the mark is further out. */}
+          {!t?.markWarnings.length && p.track.startSuggestion !== null && r.startFrame !== null && p.track.startSuggestion !== r.startFrame && (
             <div className="mt-2 flex items-center justify-between gap-2">
               <span className="num">
                 First movement looks like {p.formatFrame(p.track.startSuggestion)} (marked #{r.startFrame})

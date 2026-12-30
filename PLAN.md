@@ -25,7 +25,7 @@ Each milestone ends with `npm test` passing, `npm run build` with zero errors, a
 - [x] Playwright smoke test (desktop + mobile)
 - [x] **STOP: report and ask for real-track-video testing**
 
-M2 notes: chart deck deferred to M4 (synced chart is an M4 item). Pinch/wheel zoom and the loupe are in.
+M2 notes: the chart deck came with M4. Pinch/wheel zoom and the loupe are in.
 Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 
 ## M3 — Tracking and camera
@@ -41,17 +41,23 @@ Ghost: one at a time, pace-line mode only (3 ghosts and other modes are M4).
 - [x] Picture and overlay drawn together from the same video frame (fixes the trembling ghost)
 - [x] Smooth ghost: steady curve and marks, camera path measured from all patches, painted lanes recognised, warning when the
       finish mark contradicts the track
-- [x] **STOP: report** ← we are here (waiting for a test on your own clips and phone)
+- [x] **STOP: report** (done; tested since on three real clips)
 
 M3 notes: results and limits on real footage are in CLAUDE.md. Tracking a 10 s race takes 1–3 minutes on a laptop
 (more with a crowd in the picture), other runners of the same clip are then instant;
 speed on phones is untested.
 
 ## M4 — Ghost studio and HUD
-- [ ] Silhouette, skeleton; 3 ghosts; teammate / squad-best / target ghosts; radar; synced chart
+- [x] Up to 3 ghosts: PR, any saved run, teammate, fastest in the squad, target time
+- [x] Chart in step with the video (press to seek), time gap along the race, comparison of splits
+- [x] Ghost in the painted lane, one lane wide, still on repeated pictures
+- [ ] Silhouette and skeleton ghosts; radar
 
 ## M5 — Squad and records
-- [ ] Roster, athlete pages, leaderboards, PR history, tags; backup export/import with merge; persistence prompts
+- [x] Roster, athlete pages with progress chart, leaderboards, PR history, tags, wind, notes
+- [x] Backup export/import with merge, reminder when the last one is old, asking the browser to keep the data
+- [x] Not in the brief: steps and foot contacts, estimated time from the gun, CSV, result picture
 
 ## M6 — PWA, export and polish
-- [ ] Offline install, sunlight mode, video export, performance, edge-case list
+- [x] Sunlight mode, start page, redesign
+- [ ] Offline install, video export, performance, edge-case list

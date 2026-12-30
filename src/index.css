@@ -1,6 +1,12 @@
 @import "tailwindcss";
+/* Fonts come with the app: nothing is fetched from outside. */
+@import "@fontsource-variable/inter/wght.css";
+@import "@fontsource-variable/jetbrains-mono/wght.css";
+@import "@fontsource/barlow-condensed/600-italic.css";
+@import "@fontsource/barlow-condensed/700-italic.css";
 
-@theme {
+/* static: charts and panels also use the colours by name (var(--color-ghost3)). */
+@theme static {
   --color-bg: #080a0f;
   --color-panel: #11151e;
   --color-panel2: #161b26;
@@ -12,8 +18,48 @@
   --color-ghost3: #b388ff;
   --color-ahead: #00e676;
   --color-behind: #ff3b5c;
-  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* Text on a ghost1 surface, and the faint tint of things pointed at. */
+  --color-on1: #06141a;
+  --color-tint: rgb(255 255 255 / 0.05);
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --font-head: "Barlow Condensed", "Arial Narrow", "Roboto Condensed", sans-serif;
+}
+
+:root { color-scheme: dark; }
+
+/* Sunlight mode: a light theme for a phone outdoors. The video and what lies on it stay dark (.on-video). */
+[data-theme="sun"] {
+  --color-bg: #f4f6fa;
+  --color-panel: #ffffff;
+  --color-panel2: #e9edf4;
+  --color-line: #b9c2d2;
+  --color-ink: #05080f;
+  --color-muted: #434d61;
+  --color-ghost1: #006b94;
+  --color-ghost2: #8a5200;
+  --color-ghost3: #6a35c9;
+  --color-ahead: #00703a;
+  --color-behind: #c0002b;
+  --color-on1: #ffffff;
+  --color-tint: rgb(0 0 0 / 0.06);
+  color-scheme: light;
+}
+[data-theme="sun"] .on-video {
+  --color-bg: #080a0f;
+  --color-panel: #11151e;
+  --color-panel2: #161b26;
+  --color-line: #1e2534;
+  --color-ink: #f3f6fc;
+  --color-muted: #a5aec0;
+  --color-ghost1: #00e5ff;
+  --color-ghost2: #ffb800;
+  --color-ghost3: #b388ff;
+  --color-ahead: #00e676;
+  --color-behind: #ff3b5c;
+  --color-on1: #06141a;
+  --color-tint: rgb(255 255 255 / 0.05);
+  color: var(--color-ink);
 }
 
 html, body, #root { height: 100%; }
@@ -25,41 +71,87 @@ body {
   -webkit-font-smoothing: antialiased;
   overscroll-behavior: none;
 }
+::selection { background: var(--color-ghost1); color: var(--color-on1); }
 
 /* Every clock, speed, split and delta: monospace tabular numerals so digits never jitter. */
 .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-
+/* Headlines: the slanted, narrow letters of a start list. */
+.head { font-family: var(--font-head); font-style: italic; font-weight: 700; text-transform: uppercase; letter-spacing: 0.01em; line-height: 0.95; }
 /* Uppercase tracked micro-labels. */
-.micro { font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--color-muted); font-weight: 600; }
+.micro { font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--color-muted); font-weight: 600; }
 
 :focus-visible { outline: 2px solid var(--color-ghost1); outline-offset: 2px; }
+button, select, summary { cursor: pointer; }
+.rail-scroll, .modal-body { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
 
-input[type="range"] { accent-color: var(--color-ghost1); }
-select, input[type="number"], input[type="text"] { color-scheme: dark; }
+/* ---------- Sliders ---------- */
+input[type="range"] { appearance: none; background: transparent; height: 28px; cursor: pointer; }
+input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--color-line); }
+input[type="range"]::-moz-range-track { height: 4px; border-radius: 2px; background: var(--color-line); }
+input[type="range"]::-webkit-slider-thumb { appearance: none; width: 18px; height: 18px; margin-top: -7px; border-radius: 50%; background: var(--color-ink); border: 4px solid var(--color-ghost1); }
+input[type="range"]::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: var(--color-ink); border: 4px solid var(--color-ghost1); }
+
+/* The scrubber: the playhead is a line through the whole height of the bar. */
+input[type="range"].scrub { height: 44px; margin: 0; touch-action: none; }
+input[type="range"].scrub::-webkit-slider-runnable-track { height: 44px; background: transparent; }
+input[type="range"].scrub::-moz-range-track { height: 44px; background: transparent; }
+input[type="range"].scrub::-webkit-slider-thumb { width: 14px; height: 32px; margin-top: 6px; border-radius: 4px; border: 0; background: linear-gradient(var(--color-ink), var(--color-ink)) center / 3px 100% no-repeat; }
+input[type="range"].scrub::-moz-range-thumb { width: 14px; height: 32px; border-radius: 4px; border: 0; background: linear-gradient(var(--color-ink), var(--color-ink)) center / 3px 100% no-repeat; }
+
+/* ---------- Broadcast graphics on the video ---------- */
+.plate { background: rgb(8 10 15 / 0.78); color: var(--color-ink); border-radius: 3px; }
+.plate-cut { clip-path: polygon(0 0, 100% 0, calc(100% - 14px) 100%, 0 100%); padding-right: 26px !important; border-left: 4px solid var(--color-ghost1); }
+.plate-cut-r { clip-path: polygon(0 0, 100% 0, 100% 100%, 14px 100%); padding-left: 26px !important; border-right: 4px solid var(--color-ink); }
+
+/* ---------- Start page ---------- */
+.lanes { position: absolute; inset: 0; width: 100%; height: 100%; }
+.lanes line { stroke: color-mix(in srgb, var(--color-line) 72%, var(--color-muted)); }
+.streak { animation: run 5.2s cubic-bezier(0.32, 0, 0.7, 1) infinite; }
+.streak.late { animation-duration: 5.45s; }
+@keyframes run {
+  0% { transform: translateX(-45%); opacity: 0; }
+  8% { opacity: 1; }
+  78% { opacity: 1; }
+  92%, 100% { transform: translateX(135%); opacity: 0; }
+}
+.rise { animation: rise 0.28s ease-out both; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  .streak { animation: none; transform: translateX(30%); }
+  .streak.late { transform: translateX(22%); }
+}
 
 /* ---------- Layouts: desktop, phone portrait, phone landscape ---------- */
 .app-shell { display: flex; flex-direction: column; height: 100dvh; }
 .workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .stage-col { display: flex; flex-direction: column; min-height: 0; }
 .stage-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 52dvh; background: #000; }
+.deck { display: none; }
 .rail { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--color-line); background: var(--color-panel); }
+.landscape-only { display: none; }
 
 @media (min-width: 1024px) {
   .workspace { flex-direction: row; }
   .stage-col { flex: 1; min-width: 0; }
-  .stage-wrap { flex: 1; aspect-ratio: auto; max-height: none; }
-  .rail { flex: 0 0 380px; border-top: 0; border-left: 1px solid var(--color-line); }
+  .stage-wrap { flex: 1; min-height: 0; aspect-ratio: auto; max-height: none; }
+  .rail { flex: 0 0 392px; border-top: 0; border-left: 1px solid var(--color-line); }
+}
+/* Keep in step with DECK_QUERY in components/TelemetryDeck.tsx. */
+@media (min-width: 1024px) and (min-height: 780px) {
+  .deck { display: block; }
 }
 
 /* Phone landscape: full-bleed video, minimal transport + HUD; panel slides over on demand. */
 @media (orientation: landscape) and (max-height: 520px) {
-  .app-header { display: none; }
+  .app-header { display: none !important; }
   .workspace { flex-direction: row; }
   .stage-col { flex: 1; position: relative; }
   .stage-wrap { flex: 1; aspect-ratio: auto; max-height: none; height: 100dvh; }
-  .transport { position: absolute; left: 0; right: 0; bottom: 0; background: linear-gradient(transparent, rgba(8,10,15,.85)); border-top: 0 !important; }
+  /* It lies on the video here. */
+  [data-theme="sun"] .transport { --color-ink: #f3f6fc; --color-muted: #a5aec0; --color-line: #1e2534; --color-bg: #080a0f; --color-ghost1: #00e5ff; --color-ghost2: #ffb800; --color-on1: #06141a; --color-tint: rgb(255 255 255 / 0.05); color: var(--color-ink); color-scheme: dark; }
+  .transport { position: absolute; left: 0; right: 0; bottom: 0; background: linear-gradient(transparent, rgba(8,10,15,.85)) !important; border-top: 0 !important; }
   .rail { position: fixed; top: 0; right: 0; bottom: 0; width: min(380px, 70vw); z-index: 40; transform: translateX(100%); transition: transform .2s; }
   .rail.open { transform: none; }
   .landscape-only { display: flex !important; }
 }
-.landscape-only { display: none; }

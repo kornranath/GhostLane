@@ -113,5 +113,9 @@ describe('splits and stats', () => {
     expect(flags.some((f) => f.kind === 'speed')).toBe(true);
     expect(flags.some((f) => f.kind === 'acceleration')).toBe(true);
     expect(plausibilityFlags(curveFromModel(truth, 'blocks', 6))).toHaveLength(0);
+    // World class: 11-12 m/s² in the first steps is real; the same later in the race is not.
+    const best = curveFromModel({ vmax: 12, tau: 1, c: 0 }, 'blocks', 6);
+    expect(plausibilityFlags(best)).toHaveLength(0);
+    expect(plausibilityFlags(best.map((p) => (p.t > 3 ? { ...p, v: p.v + 11.5 * Math.min(0.1, p.t - 3) } : p))).length).toBeGreaterThan(0);
   });
 });

@@ -6,6 +6,9 @@ import { bracket, solveLinear } from './numeric';
 
 export const PLAUSIBLE_MAX_V_MPS = 13;
 export const PLAUSIBLE_MAX_ABS_A_MPS2 = 10;
+/** Out of the blocks the best push harder than that for a few tenths: real, not a mistake. */
+export const PLAUSIBLE_START_A_MPS2 = 15;
+const PUSH_S = 0.5;
 
 /** Monotone cubic (PCHIP, Fritsch–Carlson) interpolant through (xs, ys). xs strictly ascending. */
 export function pchip(xs: readonly number[], ys: readonly number[]): (x: number) => number {
@@ -303,7 +306,8 @@ export function plausibilityFlags(curve: readonly CurvePoint[]): PlausibilityFla
     if (p.v > PLAUSIBLE_MAX_V_MPS) flags.push({ kind: 'speed', t: p.t, value: p.v });
     if (i > 0) {
       const a = (p.v - curve[i - 1].v) / (p.t - curve[i - 1].t);
-      if (Math.abs(a) > PLAUSIBLE_MAX_ABS_A_MPS2) flags.push({ kind: 'acceleration', t: p.t, value: a });
+      const pushing = a > 0 && curve[0].v < 1 && p.t - curve[0].t <= PUSH_S;
+      if (Math.abs(a) > (pushing ? PLAUSIBLE_START_A_MPS2 : PLAUSIBLE_MAX_ABS_A_MPS2)) flags.push({ kind: 'acceleration', t: p.t, value: a });
     }
   }
   return flags;
