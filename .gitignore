@@ -6,6 +6,9 @@ playwright-report
 .vite
 public/mediapipe/
 
+# Test reports saved from the app (they name the video)
+ghostlane-test-*.json
+
 # User footage for the integration test: never committed (public repo, athletes may be minors)
 tests/fixtures/*
 !tests/fixtures/README.md

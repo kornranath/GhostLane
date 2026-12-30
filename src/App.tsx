@@ -41,6 +41,10 @@ import { GHOST_COLORS, ghostOptions, resolveGhosts } from './state/ghosts';
 import { ResultsPanel, basisLabel, type RunnerResultView } from './components/ResultsPanel';
 import { SquadDialog } from './components/SquadDialog';
 import { HelpDialog } from './components/HelpDialog';
+import { ReportDialog } from './components/ReportDialog';
+import { testReportJson, testReportName } from './state/testReport';
+import { download } from './state/exportRun';
+import { version as APP_VERSION } from '../package.json';
 import { Button, Tabs } from './components/ui';
 
 type Tab = 'analyse' | 'ghosts' | 'results';
@@ -73,7 +77,7 @@ export default function App() {
   const [lineDrag, setLineDrag] = useState<{ line: number; end: LineEnd; p: { x: number; y: number } } | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [modal, setModal] = useState<'squad' | 'guide' | null>(null);
+  const [modal, setModal] = useState<'squad' | 'guide' | 'report' | null>(null);
   /** The athlete whose page the squad dialog opens with. */
   const [athletePage, setAthletePage] = useState<string | null>(null);
   const [theme, toggleTheme] = useTheme();
@@ -482,6 +486,26 @@ export default function App() {
       return computeRunnerResult(base);
     });
   }, [source, draft, squad, tracks]);
+
+  const saveReport = (note: string, officialTime: string) => {
+    if (!source || !draft) return;
+    const madeAt = Date.now();
+    const json = testReportJson({
+      draft,
+      clip: { name: source.name, width: source.width, height: source.height, fileFps: source.fileFps, frames: source.frameCount(), timingMode: source.timingMode, kind: source.kind, pts: source.pts },
+      heightsM: draft.runners.map((r) => (r.athleteId ? squad.athleteById.get(r.athleteId)?.heightM : undefined) ?? 1.75),
+      results,
+      tracks,
+      trackingError: trackError,
+      vision: vision.kind === 'ready' ? vision.delegate : vision.kind,
+      browser: navigator.userAgent,
+      appVersion: APP_VERSION,
+      note,
+      officialTime,
+      madeAt,
+    });
+    download(new Blob([json], { type: 'application/json' }), testReportName(madeAt));
+  };
 
   const onSave = useCallback(
     async (index: number, approve: boolean) => {
@@ -1058,6 +1082,9 @@ export default function App() {
               <div className="truncate px-4 pt-3 text-[11px] text-muted" title={source.name}>
                 {source.name} · {source.fileFps.toFixed(source.fileFps % 1 ? 2 : 0)} fps · {source.timingMode === 'pts-table' ? 'frame times from file' : source.timingMode === 'synthetic' ? 'synthetic demo' : 'frame times measured'}
               </div>
+              <button className="min-h-11 px-4 text-[11px] text-muted underline underline-offset-2 hover:text-ink" onClick={() => setModal('report')} data-testid="open-report">
+                Save a test report
+              </button>
               {tab === 'analyse' && (
                 <AnalysePanel
                   draft={draft}
@@ -1170,6 +1197,7 @@ export default function App() {
 
       {modal === 'squad' && <SquadDialog athletes={squad.athletes} prs={squad.prs} runs={squad.runs} page={athletePage} setPage={setAthletePage} onClose={() => setModal(null)} onChanged={refreshSquad} />}
       {modal === 'guide' && <HelpDialog onClose={() => setModal(null)} />}
+      {modal === 'report' && source && draft && <ReportDialog onSave={saveReport} onClose={() => setModal(null)} />}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import { eventLabel } from '../types';
 import { deleteAthleteCascade, lastBackup, newAthlete, noteBackup, putAthlete, putMerged, removeDemoData, requestPersistence, storageStatus, type StorageStatus } from '../storage/db';
 import { makeBackup, mergeBackup, parseBackup } from '../state/backup';
 import { download } from '../state/exportRun';
+import { HEIGHT_HELP, parseHeight } from '../state/height';
 import { formatTimeWithUncertainty } from '../engine/timing';
 import { AthletePage, Leaderboard, dayOf } from './AthletePage';
 import { Button, Modal, Segmented, inputCls } from './ui';
@@ -27,6 +28,8 @@ export function SquadDialog({ athletes, prs, runs, page, setPage, onClose, onCha
   const [name, setName] = useState('');
   const [height, setHeight] = useState('');
   const [group, setGroup] = useState('');
+  /** The height box that could not be read: 'new' or an athlete's id. */
+  const [badHeight, setBadHeight] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Athlete | null>(null);
   const [status, setStatus] = useState<StorageStatus | null>(null);
   const [backedUp, setBackedUp] = useState<number | null>(null);
@@ -43,8 +46,9 @@ export function SquadDialog({ athletes, prs, runs, page, setPage, onClose, onCha
 
   const add = async () => {
     if (!name.trim()) return;
-    const h = Number(height);
-    await putAthlete(newAthlete(name, h >= 1 && h <= 2.3 ? h : undefined, group.trim() || undefined));
+    const h = parseHeight(height);
+    if (h === null) return setBadHeight('new');
+    await putAthlete(newAthlete(name, h, group.trim() || undefined));
     setName('');
     setHeight('');
     onChanged();
@@ -113,12 +117,30 @@ export function SquadDialog({ athletes, prs, runs, page, setPage, onClose, onCha
         <>
           <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-[1fr_110px_120px_auto]">
             <input aria-label="Athlete name" placeholder="Name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void add()} />
-            <input aria-label="Height in metres" placeholder="Height, m" type="number" step="0.01" min="1" max="2.3" className={inputCls} value={height} onChange={(e) => setHeight(e.target.value)} />
+            <input
+              aria-label="Height in metres"
+              aria-invalid={badHeight === 'new'}
+              placeholder="Height, m"
+              inputMode="decimal"
+              className={`${inputCls} ${badHeight === 'new' ? '!border-behind' : ''}`}
+              value={height}
+              onChange={(e) => {
+                setHeight(e.target.value);
+                setBadHeight(null);
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && void add()}
+            />
             <input aria-label="Group" placeholder="Group" className={inputCls} value={group} onChange={(e) => setGroup(e.target.value)} />
             <Button variant="primary" onClick={() => void add()} disabled={!name.trim()} data-testid="add-athlete">
               <UserPlus size={16} /> Add
             </Button>
-            <p className="text-xs text-muted sm:col-span-4">Height scales the ghost. If you leave it blank, 1.75 m is used and flagged until you set it.</p>
+            {badHeight === 'new' ? (
+              <p role="alert" className="text-xs text-behind sm:col-span-4">
+                Not added yet. {HEIGHT_HELP}
+              </p>
+            ) : (
+              <p className="text-xs text-muted sm:col-span-4">Height scales the ghost. If you leave it blank, 1.75 m is used and flagged until you set it.</p>
+            )}
           </div>
 
           {athletes.length === 0 ? (
@@ -152,15 +174,17 @@ export function SquadDialog({ athletes, prs, runs, page, setPage, onClose, onCha
                         <span className={a.heightSet ? 'text-muted' : 'text-ghost2'}>{a.heightSet ? 'Height' : 'Height not set'}</span>
                         <input
                           aria-label={`Height of ${a.name} in metres`}
-                          type="number"
-                          step="0.01"
-                          min="1"
-                          max="2.3"
+                          aria-invalid={badHeight === a.id}
+                          inputMode="decimal"
                           defaultValue={a.heightM}
-                          className={`num h-11 w-20 rounded-md border bg-bg px-2 ${a.heightSet ? 'border-line' : 'border-ghost2'}`}
+                          className={`num h-11 w-20 rounded-md border bg-bg px-2 ${badHeight === a.id ? 'border-behind' : a.heightSet ? 'border-line' : 'border-ghost2'}`}
                           onBlur={async (e) => {
-                            const h = Number(e.target.value);
-                            if (h >= 1 && h <= 2.3 && (h !== a.heightM || !a.heightSet)) {
+                            const h = parseHeight(e.target.value);
+                            if (h === null) return setBadHeight(a.id);
+                            setBadHeight((id) => (id === a.id ? null : id));
+                            // A blank box changes nothing: show the height that is saved.
+                            e.target.value = String(h ?? a.heightM);
+                            if (h !== undefined && (h !== a.heightM || !a.heightSet)) {
                               await putAthlete({ ...a, heightM: h, heightSet: true });
                               onChanged();
                             }
@@ -171,6 +195,11 @@ export function SquadDialog({ athletes, prs, runs, page, setPage, onClose, onCha
                         <Trash2 size={15} />
                       </Button>
                     </div>
+                    {badHeight === a.id && (
+                      <p role="alert" className="w-full text-right text-xs text-behind">
+                        Not saved. {HEIGHT_HELP}
+                      </p>
+                    )}
                   </li>
                 );
               })}

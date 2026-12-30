@@ -118,3 +118,19 @@ test('look: sunlight mode is remembered, and the logo leads back to the start pa
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'sun');
 });
+
+test('a test report downloads as one file with the marks and the note, and no athlete names', async ({ page }) => {
+  await loadDemo(page);
+  await page.getByTestId('open-report').click();
+  await page.getByLabel('What went wrong').fill('k j space: ghost jumps');
+  const waiting = page.waitForEvent('download');
+  await page.getByTestId('save-report').click();
+  const file = await waiting;
+  expect(file.suggestedFilename()).toMatch(/^ghostlane-test-[\d-]+\.json$/);
+  const text = readFileSync(await file.path(), 'utf8');
+  const report = JSON.parse(text);
+  expect(report.note).toBe('k j space: ghost jumps');
+  expect(report.draft.runners[0].startFrame).not.toBeNull();
+  expect(report.clip.pts.length).toBe(report.clip.frames);
+  expect(text).not.toContain('Alex Rivera');
+});

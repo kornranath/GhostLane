@@ -87,7 +87,7 @@ src/
                 VideoStage draws the picture itself (FrameSource.grab) and the overlay for that very frame in one go
   state/        analysis (pure: marks → time, ±, model curve; tracked results via measure; PR comparison; Run record);
                 lines (two-tap line placement, "what next" prompt); regrid (drafts made on a guessed frame grid);
-                demo (seed squad + PRs, demo drafts); ghosts (who may be raced, target times, up to 3); backup (JSON file,
+                demo (seed squad + PRs, demo drafts); height (a typed height: m or cm); testReport; ghosts (who may be raced, target times, up to 3); backup (JSON file,
                 merge: the newest updatedAt wins, nothing is deleted); exportRun (CSV, result picture); useSquad (IndexedDB-backed squad hook)
   components/   UI: VideoStage (zoom/pan/handles/loupe/seed tap/torso edit), Transport, AnalysePanel, TrackPanel,
                 LinesEditor, GhostPanel, ResultsPanel (+ RunDetails: tags, wind, notes), SquadDialog (+ AthletePage: runs, progress,
@@ -292,6 +292,9 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 31. **A run approved as PR goes on racing the PR it beat** ("OLD PR"): against itself every gap is zero.
 32. **Several ghosts: the gaps are listed in the corner**, only the names stand on the track; full labels covered the runners.
 33. **Demo records are left out of backups.**
+34. **Test reports** (not in the brief): "Save a test report" downloads one JSON file (marks, lines, taps, tracking, results,
+    frame times, the coach's note) to check code changes against. No video, pictures or athlete names; nothing is sent. The app
+    does not learn from it by itself.
 
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
