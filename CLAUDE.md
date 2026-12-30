@@ -57,6 +57,9 @@ src/
     follower.ts   (fallback when the camera path fails, and for the demo) follows one runner: robust motion fit in background-stabilised coordinates, position + colour +
                   size + lane; tracker.ts wraps it for offline association
     laneGuide.ts  the runner's lane as a plane through the camera: rejects neighbours in the same kit
+    secondLook.ts a zoomed second look at every planned frame the chosen runner was not found in; a reading counts only
+                  where the neighbouring frames put them. Boxes without body points are shown but not measured (boxOnly). Extra window
+                  sizes only while under 90 % of the race is read: on well-read clips the few readings they add are poor ones
     sampling.ts   adaptive frame plan (30 Hz real time as called by the pipeline; every frame ±0.25 s around start/finish/anchors; 1 s margins)
     steadyTrack.ts the chosen runner's box and torso as drawn: smoothed from both sides in time, in directions fixed to the
                   ground; fades into gaps. Measurement does not use it
@@ -299,17 +302,23 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
     frame times, the coach's note) to check code changes against. No video, pictures or athlete names; nothing is sent. The app
     does not learn from it by itself.
 
+35. **The default ghost is a runner's figure** (render/ghostFigure.ts; brief's silhouette mode): torso on the ghost distance, stride from
+    distance covered. The stride is drawn, not measured. No skeleton mode and no mode switch yet.
+36. **A typed target time counts from the gun** unless unticked: the reaction (the coach's, else 0.16 s) is taken off the ghost's time.
+37. **The finish can be timed to the coach's mark** where the tracked crossing differs by more than 0.12 s (`finishByMark`); a start whose
+    first 10 m take under 1.55 s is reported as late.
+38. **A new clip takes the last distance chosen**; on first use it must be chosen before tracking.
+
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
 | Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner |
 |---|---|---|---|---|---|
-| Broadcast 100 m A, 25 fps | 0.81 (**target 0.85 missed**) | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.085 s of the official laser splits | 2 of 40 wrong, 3 lost |
-| Broadcast 100 m B, 25 fps stored at 30 | 0.92 | 9.72 ±0.06 | official 9.90; times count from first movement, so they read lower | no reference; gaps to other lanes match official results within about 0.01 s with full-width lines | 62 of 62 right |
-| Stand video 100 m, 29.97 fps | 0.94 | 10.82 ±0.05 (the lane-3 runner; the winner reads 10.66 ±0.05) | winner 10.63 ±0.3 by eye | no reference | 1 of 38 wrong |
+| Broadcast 100 m A, 25 fps | 0.93 | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.085 s of the official laser splits | 2 of 40 wrong, 3 lost |
+| Broadcast 100 m B, 25 fps stored at 30 | 0.93 | 9.72 ±0.06 | official 9.90; times count from first movement, so they read lower | no reference; gaps to other lanes match official results within about 0.01 s with full-width lines | 62 of 62 right |
+| Stand video 100 m, 29.97 fps | 0.97 | 10.82 ±0.05 (the lane-3 runner; the winner reads 10.66 ±0.05) | winner 10.63 ±0.3 by eye | no reference | 1 of 38 wrong |
 
-Coverage is the share of analysed frames with a reading. The broadcast clip misses its target, and the footage test fails on it:
-the detector does not recognise a crouched, blurred runner in the first 0.7 s, where every frame is analysed; a tighter
-search window found only a few more. The gaps are interpolated.
+Coverage is the share of analysed frames with a reading. The second look (secondLook.ts) raised it: the broadcast clip
+now reads 0.93 (0.81 before, target 0.85), and what is still unread is interpolated.
 
 Both clips were used during development, so this is not a blind test. Detections vary slightly between runs (GPU), and with
 tiny changes of the camera path, which moves the search windows: settleMotion cost the broadcast clip 6% of all readings.

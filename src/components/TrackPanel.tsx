@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Crosshair, Eraser, Footprints, Loader2, Pencil, RotateCcw, ScanSearch, X } from 'lucide-react';
 import type { AnalysisDraft } from '../types';
 import type { TrackingData } from '../engine/trackingPipeline';
@@ -61,13 +62,26 @@ const MAPPING_TEXT: Partial<Record<string, string>> = {
 };
 
 export function TrackPanel(p: Props) {
+  // When the step being shown began, to say how long it still has: each step counts from nought.
+  const began = useRef<{ label: string; at: number; done: number } | null>(null);
+  let left: number | null = null;
+  if (p.progress) {
+    const { label, done, total } = p.progress;
+    const now = performance.now();
+    if (began.current?.label !== label || done < began.current.done) began.current = { label, at: now, done };
+    const b = began.current;
+    // Not before there is something to go by.
+    if (done - b.done >= 10 && now - b.at > 3000) left = ((now - b.at) / (done - b.done)) * (total - done) / 1000;
+  } else began.current = null;
   const r = p.draft.runners[p.activeRunner];
   if (!r) return null;
   const pan = p.draft.setup.cameraKind === 'pan';
   const states = (['start', 'finish'] as const).map((role) => lineState(p.draft.calibration.find((l) => l.role === role), pan));
   const longGaps = [...p.gaps].sort((a, b) => b.seconds - a.seconds).slice(0, 3);
-  const ready = r.seed && r.startFrame !== null && r.finishFrame !== null;
-  const missing = [!r.seed && 'pick the runner', r.startFrame === null && 'mark the start', r.finishFrame === null && 'mark the finish'].filter(Boolean).join(', ');
+  const setup = p.draft.setup;
+  const asked = setup.eventAnswered !== false && setup.slowMoAnswered && setup.cameraAnswered !== false;
+  const ready = asked && r.seed && r.startFrame !== null && r.finishFrame !== null;
+  const missing = [!asked && 'answer the clip questions above', !r.seed && 'pick the runner', r.startFrame === null && 'mark the start', r.finishFrame === null && 'mark the finish'].filter(Boolean).join(', ');
   const t = p.result?.tracked;
   const edits = (r.keyframes?.length ?? 0) + (r.deletedFrames?.length ?? 0);
   const busy = p.progress !== null;
@@ -132,6 +146,7 @@ export function TrackPanel(p: Props) {
               </span>
               <span className="num text-muted">
                 {p.progress!.done}/{p.progress!.total}
+                {left !== null && ` · about ${left < 90 ? `${Math.max(5, Math.round(left / 5) * 5)} s` : `${Math.round(left / 60)} min`} left in this step`}
               </span>
             </div>
             <div className="mb-2 h-1.5 overflow-hidden rounded bg-panel2">

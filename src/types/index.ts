@@ -127,6 +127,8 @@ export interface RunnerDraft {
   /** If true, the start/finish marks are tracker/demo suggestions not yet confirmed by the coach. */
   suggested?: boolean;
   savedRunId?: string;
+  /** The coach wants the marked finish frame, not the tracked crossing. */
+  finishByMark?: boolean;
   /** Tracking: the runner the coach tapped, and their keyframe edits. */
   seed?: { frame: number; x: number; y: number };
   keyframes?: { frame: number; x: number; y: number }[];
@@ -138,6 +140,8 @@ export interface RunnerDraft {
 }
 
 export interface ClipSetup {
+  /** False until the distance has been chosen; absent in older drafts, which keep theirs. */
+  eventAnswered?: boolean;
   event: EventKey;
   slowMoFactor: number;
   /** Capture frame rate in real time (= file fps × slowMoFactor). */

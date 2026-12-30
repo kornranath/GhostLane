@@ -1,6 +1,7 @@
 // Canvas renderers for the overlay. M2: pace line, calibration handles, loupe.
 // All drawing takes a transform from video pixels to canvas CSS pixels.
 
+import { drawFigure } from './ghostFigure';
 import type { CalibrationLine } from '../types';
 import { smoothstep, softClamp, type EdgeArrow, type GhostPlacement, type LaneMark } from './groundGhost';
 import type { ProjectedLine } from '../state/lines';
@@ -31,6 +32,8 @@ export interface PaceLineDraw {
   /** Several ghosts: their labels lie above each other, so that they can be read when the ghosts are close together. */
   row?: number;
   rows?: number;
+  /** Draw the ghost as a runner's figure instead of a post (moving camera and track views). */
+  figure?: boolean;
 }
 
 const POSTURE = 0.9;
@@ -142,16 +145,17 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   const lean = at.lean ?? 0;
   ctx.save();
   ctx.transform(1, 0, -lean, 1, lean * b.y, 0);
-  // Beam
+  // Beam (not behind a figure, which it would wash out)
   const beamW = Math.max(6, beamH * 0.12);
   const grad = ctx.createLinearGradient(0, b.y, 0, b.y - beamH * 1.15);
   grad.addColorStop(0, hexA(g.color, 0.45));
   grad.addColorStop(1, hexA(g.color, 0));
   ctx.fillStyle = grad;
-  ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
+  if (!g.figure) ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
 
   // Solid post: readable when the lane is only a few pixels wide (long shots from the stand).
-  if (post) {
+  if (post && g.figure) drawFigure(ctx, b.x, b.y, beamH / POSTURE, at.ahead ?? 1, g.distanceM, g.color);
+  else if (post) {
     ctx.beginPath();
     ctx.moveTo(b.x, b.y);
     ctx.lineTo(b.x, b.y - beamH);

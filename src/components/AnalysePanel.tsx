@@ -1,4 +1,5 @@
 import { AlertTriangle, Check, Crosshair, Flag, Plus, Trash2, UserPlus } from 'lucide-react';
+import { rememberEvent } from '../state/lastEvent';
 import type { AnalysisDraft, Athlete, CameraPosition, ClipSetup, RunnerDraft, StartType } from '../types';
 import { SLOWMO_REALTIME_THRESHOLD_FPS } from '../engine/timing';
 import type { TimingMode } from '../sources/FrameSource';
@@ -41,7 +42,10 @@ interface Props {
 export function AnalysePanel(p: Props) {
   const { draft, updateDraft } = p;
   const setup = draft.setup;
-  const setSetup = (patch: Partial<ClipSetup>) => updateDraft((d) => ({ ...d, setup: { ...d.setup, ...patch } }));
+  const setSetup = (patch: Partial<ClipSetup>) => {
+    if (patch.event) rememberEvent(patch.event);
+    updateDraft((d) => ({ ...d, setup: { ...d.setup, ...patch } }));
+  };
   const runner = draft.runners[p.activeRunner];
   const { anchorDist, setAnchorDist } = p;
   const eventId = EVENTS.find((e) => e.distanceM === setup.event.distanceM && (e.startType ?? null) === (setup.event.startType === 'flying' ? 'flying' : null))?.id ?? 'custom';
@@ -80,12 +84,13 @@ export function AnalysePanel(p: Props) {
             <select
               aria-label="Event"
               className={inputCls}
-              value={eventId}
+              value={setup.eventAnswered === false ? '' : eventId}
               onChange={(e) => {
                 const ev = EVENTS.find((x) => x.id === e.target.value);
-                if (ev) setSetup({ event: { distanceM: ev.distanceM, startType: ev.startType ?? (setup.event.startType === 'flying' ? 'blocks' : setup.event.startType) } });
+                if (ev) setSetup({ eventAnswered: true, event: { distanceM: ev.distanceM, startType: ev.startType ?? (setup.event.startType === 'flying' ? 'blocks' : setup.event.startType) } });
               }}
             >
+              {setup.eventAnswered === false && <option value="">Choose the distance…</option>}
               {EVENTS.map((e) => (
                 <option key={e.id} value={e.id}>
                   {e.label}

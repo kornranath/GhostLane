@@ -28,6 +28,8 @@ export interface TrackedDetails {
   finishSubFrame: boolean;
   /** What is wrong with the start or finish mark (also in the result's warnings). */
   markWarnings: string[];
+  /** See MeasureResult.finishMarkOffS. */
+  finishMarkOffS: number | null;
   /** Solved moving camera, for drawing on the track. Holds functions: recomputed, never stored. */
   trackCamera: GroundCamera | null;
   /** Where t = 0 lies in the video's time. */
@@ -165,6 +167,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
     edits: { manual: runner.keyframes ?? [], deleted: runner.deletedFrames ?? [] },
     startFrame: runner.startFrame,
     finishFrame: runner.finishFrame,
+    finishByMark: runner.finishByMark,
     anchors: runner.anchors,
     lines: input.calibration,
     athleteHeightM: input.athleteHeightM,
@@ -195,6 +198,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
       finishSuggestion: m.finishSuggestion,
       finishSubFrame: m.finishSubFrame,
       markWarnings: m.markWarnings,
+      finishMarkOffS: m.finishMarkOffS,
       trackCamera: m.trackCamera,
       t0VideoS: m.t0VideoS,
       leansOnModel: m.splitLabel === 'model est.',

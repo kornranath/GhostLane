@@ -1,3 +1,4 @@
+import { TYPICAL_REACTION_S } from './engine/compare';
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleHelp, FolderOpen, Moon, PanelRight, Sun, Users, X } from 'lucide-react';
 import type { AnalysisDraft, CalibrationLine, RunnerDraft } from './types';
@@ -20,6 +21,7 @@ import { gapAt, gapLabel, gapMoment, isLevel, ghostStateAt, formatGapDistance, f
 import { mpsToKmh, sampleCurve } from './engine/kinematics';
 import { modelV } from './engine/sprintModel';
 import { buildPaceLineGeometry } from './render/paceLineGeometry';
+import { eventRemembered, lastEvent } from './state/lastEvent';
 import { buildRun, comparePR, computeRunnerResult, computeTrackedResult, runnerDistanceAt } from './state/analysis';
 import { hasFar, lineShownOn, measurementLines, nextStep, placeLineTap, projectLines, type LineEnd, type Placing } from './state/lines';
 import { rangeOpacity, trackGaps, trailAt } from './render/trackOverlay';
@@ -71,6 +73,9 @@ export default function App() {
   const [ghostChoices, setGhostChoices] = useState<string[]>(['auto']);
   const [targetText, setTargetText] = useState('');
   const [ghostsOn, setGhostsOn] = useState(true);
+  const [figure, setFigure] = useState(true);
+  // Official times start at the gun: that is what people type as a target.
+  const [targetOfficial, setTargetOfficial] = useState(true);
   const [opacity, setOpacity] = useState(0.85);
   const [hud, setHud] = useState(true);
   const [placing, setPlacing] = useState<Placing | null>(null);
@@ -203,7 +208,7 @@ export default function App() {
         const d: AnalysisDraft = existing ?? {
           fingerprint: s.fingerprint.id,
           fileName: file.name,
-          setup: { event: { distanceM: 60, startType: 'blocks' }, slowMoFactor: 1, captureFps: s.fileFps, cameraPosition: 'middle', cameraKind: 'pan', cameraAnswered: false, slowMoAnswered: !ask },
+          setup: { event: lastEvent(), eventAnswered: eventRemembered(), slowMoFactor: 1, captureFps: s.fileFps, cameraPosition: 'middle', cameraKind: 'pan', cameraAnswered: false, slowMoAnswered: !ask },
           runners: [{ id: uuid(), athleteId: null, startFrame: null, finishFrame: null, anchors: [] }],
           calibration: [],
           step: 'setup',
@@ -418,7 +423,7 @@ export default function App() {
         grayDownscale: grayDownscaleFor(source.width),
         cameraKind: draft.setup.cameraKind,
         startType: draft.setup.event.startType,
-        onProgress: (done, total, stage) => setProgress({ done, total, label: stage === 'camera' ? 'Measuring camera motion…' : 'Following the runner…' }),
+        onProgress: (done, total, stage) => setProgress({ done, total, label: stage === 'camera' ? 'Measuring camera motion…' : stage === 'again' ? 'Looking again where the runner was lost…' : 'Following the runner…' }),
         signal,
       });
       if (data.points.length < 4) throw new Error('The runner could not be followed from the frame you picked. Pick them on a frame where they are clearly visible and not overlapping anyone.');
@@ -537,10 +542,11 @@ export default function App() {
   const event = setup?.event;
   const athleteId = activeRunner?.athleteId ?? null;
   const savedRunId = activeRunner?.savedRunId ?? null;
+  const reactionS = activeRunner?.reactionS;
   const options = useMemo(() => (event ? ghostOptions(squad, event, athleteId) : []), [squad, event, athleteId]);
   const { ghosts: chosenGhosts, target } = useMemo(
-    () => (event ? resolveGhosts(squad, event, athleteId, ghostChoices, targetText ? Number(targetText) : null, squad.historyTaus(athleteId), savedRunId) : { ghosts: [], target: null }),
-    [squad, event, athleteId, ghostChoices, targetText, savedRunId],
+    () => (event ? resolveGhosts(squad, event, athleteId, ghostChoices, targetText ? Number(targetText) : null, squad.historyTaus(athleteId), savedRunId, targetOfficial ? reactionS ?? TYPICAL_REACTION_S : 0) : { ghosts: [], target: null }),
+    [squad, event, athleteId, ghostChoices, targetText, savedRunId, targetOfficial, reactionS],
   );
   const ghosts = useMemo(() => chosenGhosts.filter((g) => g !== null), [chosenGhosts]);
 
@@ -652,6 +658,7 @@ export default function App() {
     const next = now.includes(f) ? now.filter((x) => x !== f) : [...now, f].sort((a, b) => a - b);
     patchExtras(active, { contacts: next.length ? next : undefined });
   }, [frameNow, contacts, patchExtras, active]);
+  const toAnalyse = useCallback(() => setTab('analyse'), []);
   const refreshSquad = useCallback(() => void squad.refresh(), [squad]);
   const deckFits = useDeck();
   const chartInDeck = deckFits && tab !== 'analyse' && !!activeResult;
@@ -659,7 +666,7 @@ export default function App() {
 
   const ghostNotice = (() => {
     if (!draft) return null;
-    if (!ghosts.length) return ghostChoices[0] === 'none' ? 'No ghost selected.' : options.length || ghostChoices.includes('target') ? 'Choose a ghost above.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first, or race a target time.`;
+    if (!ghosts.length) return ghostChoices[0] === 'none' ? 'No ghost selected.' : ghostChoices.includes('target') ? 'Enter a target time above.' : options.length ? 'Choose a ghost above.' : `No PR saved for ${eventLabel(draft.setup.event)} yet. Save and approve a run first, or race a target time.`;
     if (activeRunner?.startFrame == null) return 'Mark the runner’s start so the ghost can sync to t = 0.';
     if (pan && activeTrack?.cameraKind === 'tripod') return 'This clip was tracked as Tripod. Track the runner again in Analyse to measure how the camera moved.';
     if (!geometry && !still) {
@@ -703,6 +710,8 @@ export default function App() {
   const trackDrawAt = (frame: number) => {
     if (!source || !draft) return null;
     const tv = source.frameTime(frame);
+    // The boxes are for finding and correcting the runner: while watching a ghost or reading results they are in the way.
+    if (tab !== 'analyse') return null;
     const boxes = draft.runners.flatMap((r, i) => {
       const s = steadied[i]?.at(tv, takenAt(frame));
       if (!s?.box) return [];
@@ -762,12 +771,13 @@ export default function App() {
                 color: ghost.color,
                 label: ghost.label,
                 // Several ghosts: their gaps are listed in the corner, and only the names stand on the track. Full labels would cover the runners.
-                gapText: racing.length > 1 && hud ? null : label?.full ?? null,
+                gapText: hud ? null : label?.full ?? null,
                 edgeText: label?.short ?? null,
                 gapColor: color,
                 opacity: state.opacity * opacity * fade,
                 heightM: ghost.heightM,
                 underHud: hud,
+                figure,
                 row: i,
                 rows: racing.length,
               },
@@ -1029,12 +1039,12 @@ export default function App() {
                   </>
                 )}
                 {seeding && (
-                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1" data-testid="seed-prompt">
+                  <div className={`pointer-events-none absolute inset-x-2 ${hud ? 'top-14' : 'top-2'} mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1`} data-testid="seed-prompt">
                     {trackError ? 'No one found there. Tap the runner again' : 'Tap the runner’s body'}
                   </div>
                 )}
                 {placingText && (
-                  <div className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1" data-testid="place-prompt">
+                  <div className={`pointer-events-none absolute inset-x-2 ${hud ? 'top-14' : 'top-2'} mx-auto w-fit rounded-full bg-ghost1 px-3 py-1 text-center text-xs font-semibold text-on1`} data-testid="place-prompt">
                     {placingText}
                   </div>
                 )}
@@ -1108,7 +1118,7 @@ export default function App() {
                   setAnchorDist={setAnchorDist}
                   openSquad={() => openSquad()}
                   steps={[
-                    { label: 'Clip', done: draft.setup.slowMoAnswered && draft.setup.cameraAnswered !== false },
+                    { label: 'Clip', done: draft.setup.slowMoAnswered && draft.setup.cameraAnswered !== false && draft.setup.eventAnswered !== false },
                     { label: 'Mark', done: activeRunner?.startFrame != null && activeRunner.finishFrame != null },
                     { label: 'Lines', done: (['start', 'finish'] as const).every((role) => draft.calibration.some((l) => l.role === role && (hasFar(l) || !pan))) },
                     { label: 'Track', done: !!activeTrack },
@@ -1176,6 +1186,10 @@ export default function App() {
                   targetText={targetText}
                   setTargetText={setTargetText}
                   target={target}
+                  figure={figure}
+                  setFigure={setFigure}
+                  targetOfficial={targetOfficial}
+                  setTargetOfficial={setTargetOfficial}
                   ghostsOn={ghostsOn}
                   setGhostsOn={setGhostsOn}
                   opacity={opacity}
@@ -1190,9 +1204,10 @@ export default function App() {
                   updateDraft={updateDraft}
                   mapping={geometry?.kind ?? (solved ? 'camera' : null)}
                   notice={ghostNotice}
+                  suggestedTarget={activeResult?.formatted.value ?? null}
                 />
               )}
-              {tab === 'results' && <ResultsPanel draft={draft} views={views} onSave={onSave} busy={busy} chartInDeck={chartInDeck} onSeekTime={seekTime} onPatch={patchExtras} onContact={markContact} onChanged={refreshSquad} />}
+              {tab === 'results' && <ResultsPanel onAssign={toAnalyse} draft={draft} views={views} onSave={onSave} busy={busy} chartInDeck={chartInDeck} onSeekTime={seekTime} onPatch={patchExtras} onContact={markContact} onChanged={refreshSquad} />}
             </div>
           </aside>
         </div>

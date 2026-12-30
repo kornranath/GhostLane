@@ -34,6 +34,8 @@ export interface TrackPoint {
   torso: { x: number; y: number };
   footY: number;
   source: 'detect' | 'manual';
+  /** A box found without body points, its torso placed as in the neighbouring frames (secondLook.ts): shown, not measured. */
+  boxOnly?: true;
   /** Association cost (lower is better), for confidence. */
   cost: number;
 }

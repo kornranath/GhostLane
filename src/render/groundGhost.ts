@@ -24,6 +24,8 @@ export interface LaneMark {
   pxPerM: number;
   /** How far the upright goes sideways in the picture per pixel it goes up (the camera looks at it at an angle). */
   lean?: number;
+  /** Which way the race runs in the picture: +1 towards the right, -1 towards the left. */
+  ahead?: number;
 }
 
 export interface Rect {
@@ -72,7 +74,8 @@ export function laneMarkAt(cam: GroundCamera, s: number, t: number): LaneMark | 
   const up = cam.project(s, 0, 1, t);
   if (!near || !far || !base || !up) return null;
   const lean = Math.max(-0.5, Math.min(0.5, (up.x - base.x) / Math.max(1e-6, base.y - up.y)));
-  return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y), lean };
+  const next = cam.project(s + 1, 0, 0, t);
+  return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y), lean, ahead: next && next.x < base.x ? -1 : 1 };
 }
 
 /** How far a point is inside a rectangle, pixels (negative: outside). */

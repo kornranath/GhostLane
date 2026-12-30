@@ -19,7 +19,7 @@ interface Outcome {
   scene: SyntheticScene;
   tracking: TrackingData;
   run: MeasuredRun;
-  markedAt: (finish: number, start?: number) => MeasuredRun | null;
+  markedAt: (finish: number, start?: number, finishByMark?: boolean) => MeasuredRun | null;
 }
 
 async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDistances: number[]): Promise<Outcome> {
@@ -81,7 +81,7 @@ async function analyse(variant: SyntheticVariantId, fps: SyntheticFps, lineDista
   };
   const run = measureRun(input);
   if (!run) throw new Error('measureRun returned null');
-  return { scene, tracking, run, markedAt: (finish: number, start = startFrame) => measureRun({ ...input, startFrame: start, finishFrame: finish }) };
+  return { scene, tracking, run, markedAt: (finish: number, start = startFrame, finishByMark = false) => measureRun({ ...input, startFrame: start, finishFrame: finish, finishByMark }) };
 }
 
 const truthSplit = (sc: SyntheticScene, d: number) => modelTimeAtDistance(sc.runners[0].model, 'blocks', d);
@@ -134,6 +134,20 @@ describe('M3 targets: panning 100 m @ 60 fps (lines at 0, 30, 60, 100 m)', () =>
     expect(early.startMarkEarlyS).toBeGreaterThan(0.5);
     expect(early.startMarkEarlyS).toBeLessThan(1.1);
     expect(early.warnings[0]).toMatch(/only starts moving about [\d.]+ s after the marked start, near #\d+/);
+  });
+
+  it('says so when the start is marked well after the runner moves', () => {
+    const A = out.scene.runners[0];
+    expect(out.run.warnings.join(' ')).not.toMatch(/looks late/);
+    expect(out.markedAt(A.finishFrame, A.startFrame + 48)!.warnings.join(' ')).toMatch(/first 10 m come out in [\d.]+ s.*looks late/);
+  });
+
+  it('times a correct finish mark the same whether the coach insists on it or not', () => {
+    const A = out.scene.runners[0];
+    expect(out.run.finishMarkOffS).toBeNull();
+    const forced = out.markedAt(A.finishFrame, A.startFrame, true)!;
+    expect(forced.finishSubFrame).toBe(false);
+    expect(Math.abs(forced.totalTimeS - out.run.totalTimeS)).toBeLessThanOrEqual(1 / 60);
   });
 
   it('10 m splits within 0.05 s', () => {

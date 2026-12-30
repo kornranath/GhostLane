@@ -30,6 +30,8 @@ export interface MeasureInput {
   edits: KeyframeEdits;
   startFrame: number;
   finishFrame: number;
+  /** Time to the marked finish frame even where the track shows the torso crossing elsewhere. */
+  finishByMark?: boolean;
   anchors: { distanceM: number; frame: number }[];
   /** Placed calibration lines with distances already resolved (start = 0, finish = D). */
   lines: CalibrationLine[];
@@ -59,6 +61,9 @@ export interface MeasuredRun {
   finishSuggestion: number | null;
   /** How far short of the finish line the runner is seen at the marked finish frame, when the mark cannot be right. */
   finishMarkShortM: number | null;
+  /** How far the tracked torso reaches the finish line from the marked frame, real seconds (+ = later), when that is more
+   *  than marking carefully explains. Null when they agree or nobody was seen crossing. */
+  finishMarkOffS: number | null;
   /** How long the runner stays put after the marked start, when the mark cannot be right. Real seconds. */
   startMarkEarlyS: number | null;
   /** What is wrong with the start or finish mark, in words. Also in `warnings`. */
@@ -102,6 +107,13 @@ export function measureRun(inp: MeasureInput): MeasuredRun | null {
   if (run.finishMarkShortM) {
     const m = run.finishMarkShortM;
     run.markWarnings.push(`At the marked finish frame the runner is about ${Math.abs(m).toFixed(1)} m ${m > 0 ? 'before' : 'past'} the finish line. Check the finish mark: the time and the ghost depend on it.`);
+  }
+  const first10 = inp.setup.event.startType !== 'flying' ? run.splits.find((s) => s.distanceM === 10) : undefined;
+  if (first10 && first10.timeS < FASTEST_10M_S) run.markWarnings.push(`The first 10 m come out in ${first10.timeS.toFixed(2)} s, faster than anyone runs them from a standstill. Check the start mark: it looks late.`);
+  if (run.finishMarkOffS !== null) {
+    const s = Math.abs(run.finishMarkOffS).toFixed(2);
+    const when = run.finishMarkOffS > 0 ? 'after' : 'before';
+    run.markWarnings.push(inp.finishByMark ? `Timed to your finish mark. The tracked torso reaches the line ${s} s ${when} it.` : `The time is taken where the tracked torso reaches the finish line, ${s} s ${when} your mark.`);
   }
   run.warnings.unshift(...run.markWarnings);
   return run;
@@ -202,6 +214,10 @@ export function carriedOn(seen: readonly { t: number; d: number }[], distanceM: 
 
 /** A start mark earlier than the first movement by less than this is not reported: noise and slow starters reach 0.2 s. */
 const START_EARLY_LIMIT_S = 0.4;
+/** Tracked finish and marked frame further apart than this (real seconds) is pointed out. */
+const FINISH_OFF_LIMIT_S = 0.12;
+/** Nobody has covered the first 10 m from rest in less (the best take 1.7 s after first moving): a late start mark. */
+const FASTEST_10M_S = 1.55;
 
 /**
  * How long the runner stays where they are after t = 0 (real seconds), or null if they set off as they should. From rest the
@@ -254,7 +270,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   const D = setup.event.distanceM;
   const st = setup.event.startType;
   const warnings: string[] = [];
-  let merged = mergeKeyframes(tracking.points, inp.edits, inp.frameTime);
+  let merged = mergeKeyframes(tracking.points.filter((p) => !p.boxOnly), inp.edits, inp.frameTime);
   const all = buildTorsoSeries(merged);
   if (!all) return null;
   let series = all;
@@ -394,7 +410,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     t0 = c ?? t0Guess;
   } else t0 = eventAt(inp.startFrame);
   const cF = crossingTime(D, inp.finishFrame);
-  const finishSubFrame = cF !== null && !!lineFor(D);
+  const finishSubFrame = !inp.finishByMark && cF !== null && !!lineFor(D);
   let finishMarkShortM: number | null = null;
   if (cF === null && mapping !== 'runner-relative' && lineFor(D)) {
     // Nobody seen crossing near the mark. If the runner is seen elsewhere at that moment, the mark is wrong, and the total
@@ -406,7 +422,10 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
       if (Math.abs(short) > Math.max(1, 2 * median(near.map((s) => sigmaS?.(s) ?? 0)))) finishMarkShortM = short;
     }
   }
-  const tF = cF ?? eventAt(inp.finishFrame);
+  const off = cF === null ? 0 : (cF - eventAt(inp.finishFrame)) / slow;
+  const finishMarkOffS = Math.abs(off) > FINISH_OFF_LIMIT_S ? off : null;
+  // The track places the crossing within a frame, so it is used, but the coach has the last word (inp.finishByMark).
+  const tF = (inp.finishByMark ? null : cF) ?? eventAt(inp.finishFrame);
   const T = (tF - t0) / slow;
   if (!(T > 0)) return null;
   const finishSuggestion = cF !== null ? pts.findIndex((p) => p >= cF) : null;
@@ -466,6 +485,8 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   const stats = runStats(curve, D, T);
   const flags = plausibilityFlags(curve);
   if (flags.length) warnings.push(`Physically implausible values at ${flags.length} points (speed > 13 m/s or |a| > 10 m/s²): check the torso keyframes.`);
+  // Sprinters reach top speed well before the end of a race: a peak on the line says more about the distances than the runner.
+  if (st !== 'flying' && D >= 60 && stats.peakAtM > D - 10) warnings.push('The speed peaks in the last 10 m, which sprinters seldom do: the distances near the finish may be off. If your marks and lines are right, tap a line in the second half of the race.');
 
   // ---------- Confidence ----------
   const baseFrames = tracking.framesAnalysed.length ? tracking.framesAnalysed : tracking.pans.map((p) => p.frame);
@@ -502,6 +523,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     finishVideoS: tF,
     finishSubFrame,
     finishMarkShortM,
+    finishMarkOffS,
     startMarkEarlyS: null,
     markWarnings: [],
     finishSuggestion: finishSuggestion !== null && finishSuggestion >= 0 ? finishSuggestion : null,

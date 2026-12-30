@@ -15,6 +15,10 @@ interface Props {
   targetText: string;
   setTargetText: (v: string) => void;
   target: TargetInfo | null;
+  figure: boolean;
+  setFigure: (v: boolean) => void;
+  targetOfficial: boolean;
+  setTargetOfficial: (v: boolean) => void;
   ghostsOn: boolean;
   setGhostsOn: (v: boolean) => void;
   opacity: number;
@@ -29,6 +33,8 @@ interface Props {
   updateDraft: (fn: (d: AnalysisDraft) => AnalysisDraft) => void;
   mapping: 'linear' | 'projective' | 'camera' | null;
   notice: string | null;
+  /** This run's time, offered as a target while there is no saved run to race. */
+  suggestedTarget: string | null;
 }
 
 const onOff = [
@@ -76,8 +82,14 @@ export function GhostPanel(p: Props) {
               <div className="ml-3.5 mt-2">
                 <label className="flex items-center gap-2 text-sm">
                   <input aria-label="Target time in seconds" type="number" step="0.01" min="1" placeholder="e.g. 11.20" className={`${inputCls} num !w-32`} value={p.targetText} onChange={(e) => p.setTargetText(e.target.value)} data-testid="target-time" />
-                  <span className="text-muted">seconds, from first movement</span>
+                  <span className="text-muted">seconds</span>
                 </label>
+                {draft.setup.event.startType !== 'flying' && (
+                  <label className="flex min-h-11 items-center gap-2 text-sm">
+                    <input type="checkbox" className="h-5 w-5" checked={p.targetOfficial} onChange={(e) => p.setTargetOfficial(e.target.checked)} data-testid="target-official" />
+                    Official time (from the gun)
+                  </label>
+                )}
                 {p.target && (
                   <p className={`mt-1 text-xs ${p.target.warning ? 'text-ghost2' : 'text-muted'}`}>
                     {p.target.warning ?? (p.target.basis === 'pr' ? 'Runs like the athlete’s PR, evenly sped up to this time.' : 'Runs like a typical sprint over this distance (model est.).')}
@@ -97,6 +109,19 @@ export function GhostPanel(p: Props) {
           <p className="mt-3 rounded-md border border-ghost2/40 bg-ghost2/10 p-2 text-xs text-ghost2" data-testid="ghost-notice">
             {p.notice}
           </p>
+        )}
+        {p.notice && p.suggestedTarget && !p.options.length && !p.choices.includes('target') && (
+          <Button
+            className="mt-2"
+            onClick={() => {
+              p.setTargetOfficial(false);
+              p.setTargetText(p.suggestedTarget!);
+              p.setChoices(['target']);
+            }}
+            data-testid="race-target"
+          >
+            Race a target of {p.suggestedTarget} s
+          </Button>
         )}
       </Section>
 

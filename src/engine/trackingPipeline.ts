@@ -10,6 +10,7 @@
 // the background. Camera and tracks are reused when another runner is tapped. If the camera motion could not be
 // measured, the older single-runner follower (follower.ts) is used.
 
+import { secondLook } from './secondLook';
 import type { Box, Detection, TrackPoint } from './tracker';
 import { pickSeed, torsoFromBox } from './tracker';
 import { CAMERA_AWARE, FOLLOWER_DEFAULTS, RunnerFollower } from './follower';
@@ -117,7 +118,7 @@ export interface TrackingInput {
   signal?: { aborted: boolean };
 }
 
-export type TrackingStage = 'camera' | 'runner';
+export type TrackingStage = 'camera' | 'runner' | 'again';
 
 export class TrackingCancelled extends Error {}
 export class RunnerNotFound extends Error {}
@@ -386,7 +387,10 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   const reaches = (done: readonly number[]) => done.length > 0 && pts[done[0]] <= pts[plan.frames[0]] + slack && pts[done[done.length - 1]] >= pts[plan.frames[plan.frames.length - 1]] - slack;
   if (prior?.pack.length && reaches(prior.framesAnalysed)) {
     const points = trackAt(prior.pack, seed);
-    if (points) return { ...prior, seed, points, startSuggestion: await suggestStart(input, prior, points, prior.pack), createdAt: Date.now() };
+    if (points) {
+      const all = await fillHoles(input, prior, points, prior.pack, plan.frames, prior.framesAnalysed);
+      return { ...prior, seed, points: all, startSuggestion: await suggestStart(input, prior, all, prior.pack), createdAt: Date.now() };
+    }
   }
 
   // The tapped person first, so a bad tap is reported at once rather than after the camera pass.
@@ -474,6 +478,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     }
   }
   points.sort((a, b) => a.frame - b.frame);
+  const filled = chosen ? await fillHoles(input, camera, points, pack, plan.frames, looked) : points;
 
   const pans: PanSample[] = camera.poses.length
     ? camera.poses.map((q) => {
@@ -484,7 +489,7 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
   return {
     version: TRACKING_VERSION,
     seed,
-    points,
+    points: filled,
     pack: chosen ? pack : [],
     framesAnalysed: looked,
     repeated: camera.repeated,
@@ -495,11 +500,43 @@ export async function runTracking(input: TrackingInput): Promise<TrackingData> {
     panStatus: camera.status,
     panSpreadRad: camera.spreadRad,
     panCoverage: camera.coverage,
-    startSuggestion: await suggestStart(input, camera, points, chosen ? pack : []),
+    startSuggestion: await suggestStart(input, camera, filled, chosen ? pack : []),
     createdAt: Date.now(),
     slowMo: input.slowMo,
     cameraKind: input.cameraKind,
   };
+}
+
+/** The chosen runner with a closer look taken wherever they were not found (secondLook.ts). Real video only. */
+async function fillHoles(input: TrackingInput, camera: { poses: PoseSample[]; k1: number; repeated: number[] }, points: TrackPoint[], pack: TrackPoint[][], frames: readonly number[], looked: readonly number[]): Promise<TrackPoint[]> {
+  if (input.singleLook) return points;
+  const { pts, provider } = input;
+  const cx = input.widthFull / 2;
+  const cy = input.heightFull ? input.heightFull / 2 : (input.widthFull * 9) / 32;
+  const repeated = new Set(camera.repeated);
+  const captured = captureTimes(camera.poses.map((p) => p.frame), pts, repeated);
+  const found = await secondLook({
+    points,
+    pack,
+    frames: frames.filter((f) => !repeated.has(f)),
+    race: looked.filter((f) => f >= input.startFrame && f <= input.finishFrame),
+    pts,
+    slowMo: input.slowMo,
+    warp: (from, to) => {
+      const { map } = backgroundWarp(camera.poses, camera.k1, cx, cy, pts[from], pts[to]);
+      return (p) => map(p.x, p.y);
+    },
+    detections: (f, window) => {
+      if (input.signal?.aborted) throw new TrackingCancelled('Tracking cancelled');
+      return provider.detections(f, [window]);
+    },
+    onProgress: (done, total) => input.onProgress?.(done, total, 'again'),
+  });
+  const timed = found.map((p) => {
+    const tc = captured.get(p.frame);
+    return tc !== undefined && Math.abs(tc - p.t) > 1e-6 ? { ...p, tc } : p;
+  });
+  return [...points, ...timed].sort((a, b) => a.frame - b.frame);
 }
 
 /**

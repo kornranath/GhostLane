@@ -38,6 +38,8 @@ interface Props {
   onPatch: (index: number, patch: Partial<RunnerDraft>) => void;
   onContact: () => void;
   onChanged: () => void;
+  /** Takes the coach to where an athlete is assigned. */
+  onAssign: () => void;
 }
 
 export const basisLabel = (r: RunnerResult) => (r.method === 'model-from-total' ? 'model est.' : r.method === 'tracked' ? (r.tracked?.leansOnModel ? 'model est.' : r.confidence === 'low' ? 'tracked est.' : 'tracked') : 'est.');
@@ -93,6 +95,19 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
       <div className="mb-3 text-xs text-muted">
         {event.startType === 'flying' ? 'Fly line to finish, torso.' : 'Timed from first movement to torso crossing.'} ± is one frame at {Math.round(draft.setup.captureFps)} fps on each mark, combined.
       </div>
+      {/* People know official times, which start at the gun: beside the measured time, or it looks wrong. */}
+      {gunText && (
+        <p className="mb-3 text-sm" data-testid="gun-headline">
+          From the gun, as official clocks count: about <span className="num font-semibold">{gunText.value}</span> <span className="num text-muted">{gunText.uncertainty} s · est.</span>
+        </p>
+      )}
+
+      {r.tracked && r.tracked.finishMarkOffS !== null && (
+        <label className="mb-3 flex min-h-11 items-center gap-2 text-sm">
+          <input type="checkbox" className="h-5 w-5" checked={!!v.runner.finishByMark} onChange={(e) => p.onPatch(v.index, { finishByMark: e.target.checked || undefined })} data-testid="finish-by-mark" />
+          Time to my marked finish frame instead
+        </label>
+      )}
 
       {/* Above the buttons that save: a wrong mark makes a wrong PR, and a wrong ghost. */}
       {r.tracked?.markWarnings.map((w) => (
@@ -130,7 +145,7 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
           </div>
         </div>
       )}
-      {!v.athlete && <p className="mb-3 rounded-md border border-line p-2 text-xs text-muted">Assign an athlete in Analyse to save this run.</p>}
+      {!v.athlete && <p className="mb-3 rounded-md border border-line p-2 text-xs text-muted"><button type="button" className="min-h-11 text-left text-ink underline" onClick={p.onAssign}>Assign an athlete in Analyse</button> to save this run.</p>}
       {v.savedRun && (
         <div className="mb-4">
           <p className="mb-3 flex items-center gap-2 rounded-md border border-ahead/40 bg-ahead/10 p-2 text-xs text-ahead" data-testid="saved">
@@ -145,7 +160,7 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
         <Stat label="Average speed" value={r.stats.avgSpeedMps.toFixed(sd)} unit="m/s" sub={`${mpsToKmh(r.stats.avgSpeedMps).toFixed(sd)} km/h`} />
         {phases && event.startType !== 'flying' && phases.to30S !== null && event.distanceM > 30 && <Stat label={`First 30 m · ${label}`} value={phases.to30S.toFixed(2)} unit="s" sub={`near top speed ${phases.nearPeakFromM.toFixed(0)}–${phases.nearPeakToM.toFixed(0)} m`} />}
         {/* A model fitted to the total alone knows nothing about this runner's fading. */}
-        {phases && r.method === 'tracked' && event.startType !== 'flying' && event.distanceM >= 60 && <Stat label={`Lost by the finish · ${label}`} value={(100 * phases.fadeShare).toFixed(0)} unit="%" sub="of top speed" />}
+        {phases && r.method === 'tracked' && event.startType !== 'flying' && event.distanceM >= 60 && r.stats.peakAtM <= event.distanceM - 10 && <Stat label={`Lost by the finish · ${label}`} value={(100 * phases.fadeShare).toFixed(0)} unit="%" sub="of top speed" />}
       </dl>
 
       {!(p.chartInDeck && v.active) && <SpeedChart curve={r.curve} distanceM={event.distanceM} ghosts={v.ghosts} estLabel={label} live={v.active} onSeekTime={v.active ? p.onSeekTime : undefined} />}

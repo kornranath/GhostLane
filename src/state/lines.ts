@@ -93,9 +93,10 @@ export function projectLines(lines: readonly CalibrationLine[], cam: GroundCamer
 export function nextStep(setup: ClipSetup, runner: RunnerDraft | undefined, lines: readonly CalibrationLine[], tracked: boolean): string | null {
   if (!runner || tracked) return null;
   const pan = setup.cameraKind === 'pan';
+  if (setup.eventAnswered === false) return 'Choose the distance under Event.';
   if (!setup.slowMoAnswered) return 'Say whether the clip was filmed in slow motion.';
   if (setup.cameraAnswered === false) return 'Say whether the camera stood still (Tripod) or turned to follow the runner (Panning).';
-  if (runner.startFrame === null) return 'Step to the first movement and mark the start.';
+  if (runner.startFrame === null) return `Step to the first movement and mark the start (distance: ${setup.event.distanceM} m).`;
   if (runner.finishFrame === null) return 'Step to the frame where the torso reaches the finish and mark it.';
   if (!runner.seed) return 'Stop on a frame where the runner is easy to see and tap them.';
   for (const role of ['start', 'finish'] as const) {

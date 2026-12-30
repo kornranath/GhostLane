@@ -50,7 +50,9 @@ export interface TargetInfo {
 }
 
 /** A ghost that finishes in exactly `timeS`. With a PR it runs like the athlete does, otherwise like a typical sprinter. */
-export function targetGhost(timeS: number, event: EventKey, pr: Run | null, taus: readonly number[], athlete: Athlete | undefined, color: string): { ghost: Ghost; info: TargetInfo } | null {
+export function targetGhost(typedS: number, event: EventKey, pr: Run | null, taus: readonly number[], athlete: Athlete | undefined, color: string, reactionS = 0): { ghost: Ghost; info: TargetInfo } | null {
+  // A time from the gun includes the reaction; the ghost, like every record, runs from first movement. No gun in a flying start.
+  const timeS = typedS - (event.startType === 'flying' ? 0 : reactionS);
   if (!(timeS > 0) || !Number.isFinite(timeS)) return null;
   const { distanceM, startType } = event;
   // Faster than 13 m/s or slower than a walk on average: a typo.
@@ -61,13 +63,13 @@ export function targetGhost(timeS: number, event: EventKey, pr: Run | null, taus
   const curve = run ? timeScaleCurve(run.curve, pr!.totalTimeS, timeS) : curveFromModel(solved.params, startType, timeS);
   const peak = run ? Math.max(...curve.map((p) => p.v)) : modelPeak(solved.params, startType, timeS).v;
   return {
-    ghost: { id: 'target', label: `TARGET ${timeS.toFixed(2)}`, color, curve, distanceM, finishTimeS: timeS, startType, heightM: athlete?.heightM ?? 1.75 },
+    ghost: { id: 'target', label: `TARGET ${typedS.toFixed(2)}`, color, curve, distanceM, finishTimeS: timeS, startType, heightM: athlete?.heightM ?? 1.75 },
     info: { basis: usePR ? 'pr' : 'model', warning: peak > 12.5 ? `Needs a top speed of about ${peak.toFixed(1)} m/s: faster than any recorded human sprint.` : null },
   };
 }
 
 /** The ghosts for the choices made, each in the colour of its place. A run is never drawn twice. */
-export function resolveGhosts(squad: Squad, event: EventKey, athleteId: string | null, choices: readonly GhostChoice[], targetS: number | null, taus: readonly number[], thisRunId: string | null = null): { ghosts: (Ghost | null)[]; target: TargetInfo | null } {
+export function resolveGhosts(squad: Squad, event: EventKey, athleteId: string | null, choices: readonly GhostChoice[], targetS: number | null, taus: readonly number[], thisRunId: string | null = null, targetReactionS = 0): { ghosts: (Ghost | null)[]; target: TargetInfo | null } {
   const own = athleteId ? squad.prs.find((p) => p.key === prKey(athleteId, event)) : undefined;
   // Once this very run is the PR, it goes on racing the PR before: against itself every gap is zero.
   const before = own && own.runId === thisRunId ? [...own.previousRunIds].reverse().find((id) => squad.runById.has(id)) : own?.runId;
@@ -79,7 +81,7 @@ export function resolveGhosts(squad: Squad, event: EventKey, athleteId: string |
     const color = GHOST_COLORS[i];
     if (choice === 'target') {
       if (used.has('target') || targetS === null) return null;
-      const t = targetGhost(targetS, event, ownRun, taus, athlete, color);
+      const t = targetGhost(targetS, event, ownRun, taus, athlete, color, targetReactionS);
       if (!t) return null;
       used.add('target');
       target = t.info;
