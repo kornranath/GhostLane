@@ -19,8 +19,11 @@ export const HALF_LANE_M = 0.61;
 export interface LaneMark {
   near: Pt;
   far: Pt;
+  /** Foot of the ghost's upright. */
   base: Pt;
   pxPerM: number;
+  /** How far the upright goes sideways in the picture per pixel it goes up (the camera looks at it at an angle). */
+  lean?: number;
 }
 
 export interface Rect {
@@ -63,10 +66,13 @@ export function laneMarkAt(cam: GroundCamera, s: number, t: number): LaneMark | 
   const half = cam.lane ? cam.lane.widthAt(t) / 2 : HALF_LANE_M;
   const near = cam.project(s, y - half, 0, t);
   const far = cam.project(s, y + half, 0, t);
-  const base = cam.project(s, y, 0, t);
-  const up = cam.project(s, y, 1, t);
+  // The upright stands where distances are measured, over y = 0: a runner's torso at s lies on it (trackCamera's
+  // distanceOf). The line across the lane goes where the lane is seen, which can be a little to one side.
+  const base = cam.project(s, 0, 0, t);
+  const up = cam.project(s, 0, 1, t);
   if (!near || !far || !base || !up) return null;
-  return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y) };
+  const lean = Math.max(-0.5, Math.min(0.5, (up.x - base.x) / Math.max(1e-6, base.y - up.y)));
+  return { near, far, base, pxPerM: Math.hypot(up.x - base.x, up.y - base.y), lean };
 }
 
 /** How far a point is inside a rectangle, pixels (negative: outside). */

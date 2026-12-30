@@ -150,6 +150,8 @@ therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoF
 - Everything drawn is a pure function of the frame, smoothed over time beforehand, never from draw to draw: scrubbing
   back shows what playing showed. Raw detector boxes tremble by tens of pixels, so playback draws `steadyTrack`; editing
   shows the points themselves.
+- The ghost's upright stands over y = 0 and leans with the camera (`LaneMark.lean`), the line distanceOf measures along, so a
+  ghost level with the runner runs through their torso. Only the line across the lane follows the painted lane.
 - Ghosts and live gaps use `steadyCurve` (engine/ghost.ts): a tracked record's distances carry box noise, and a ghost
   that follows them surges between 7 and 14 m/s. Records, splits and results keep the measured curve.
 - Things that come and go fade: the mark hands over to the edge arrow (`leaving`), the ghost at the ends of the
@@ -292,7 +294,8 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
 31. **A run approved as PR goes on racing the PR it beat** ("OLD PR"): against itself every gap is zero.
 32. **Several ghosts: the gaps are listed in the corner**, only the names stand on the track; full labels covered the runners.
 33. **Demo records are left out of backups.**
-34. **Test reports** (not in the brief): "Save a test report" downloads one JSON file (marks, lines, taps, tracking, results,
+34. **Test reports** (not in the brief): "Save a test report" writes one JSON file into a folder the coach picks once
+    (`training/`, git-ignored), or downloads it where the browser has no folder access: (marks, lines, taps, tracking, results,
     frame times, the coach's note) to check code changes against. No video, pictures or athlete names; nothing is sent. The app
     does not learn from it by itself.
 

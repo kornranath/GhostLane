@@ -1,11 +1,18 @@
 import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { Button, Field, Modal, inputCls } from './ui';
+import { canPickFolder, forgetReportFolder } from '../storage/reportFolder';
 
-export function ReportDialog({ onSave, onClose }: { onSave: (note: string, officialTime: string) => void; onClose: () => void }) {
+interface Props {
+  /** Resolves to the name of the folder written to, or null if the file was downloaded instead. */
+  onSave: (note: string, officialTime: string) => Promise<string | null>;
+  onClose: () => void;
+}
+
+export function ReportDialog({ onSave, onClose }: Props) {
   const [note, setNote] = useState('');
   const [official, setOfficial] = useState('');
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<{ folder: string | null } | null>(null);
   return (
     <Modal title="Test report" onClose={onClose}>
       <p className="mb-3 text-sm text-muted">
@@ -19,7 +26,15 @@ export function ReportDialog({ onSave, onClose }: { onSave: (note: string, offic
       </Field>
       {saved && (
         <p role="status" className="mb-3 rounded-md border border-ahead/40 bg-ahead/10 p-2 text-sm">
-          Saved to your downloads. Give that file, and the video if you can, to whoever works on the app.
+          {saved.folder === null ? 'Saved to your downloads.' : `Saved to the folder “${saved.folder}”.`} Keep the video too: some problems need it.
+        </p>
+      )}
+      {canPickFolder() && (
+        <p className="mb-3 text-xs text-muted">
+          The first time, choose the <span className="text-ink">training</span> folder inside your GhostLane folder. Reports then go there by themselves.{' '}
+          <button className="min-h-11 text-ink underline underline-offset-2" onClick={() => void forgetReportFolder().then(() => setSaved(null))}>
+            Choose a different folder next time
+          </button>
         </p>
       )}
       <div className="flex justify-end gap-2">
@@ -27,9 +42,9 @@ export function ReportDialog({ onSave, onClose }: { onSave: (note: string, offic
         <Button
           variant="primary"
           data-testid="save-report"
-          onClick={() => {
-            onSave(note.trim(), official.trim());
-            setSaved(true);
+          onClick={async () => {
+            setSaved(null);
+            setSaved({ folder: await onSave(note.trim(), official.trim()) });
           }}
         >
           <Download size={16} /> Save report

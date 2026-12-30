@@ -44,6 +44,7 @@ import { HelpDialog } from './components/HelpDialog';
 import { ReportDialog } from './components/ReportDialog';
 import { testReportJson, testReportName } from './state/testReport';
 import { download } from './state/exportRun';
+import { saveToReportFolder } from './storage/reportFolder';
 import { version as APP_VERSION } from '../package.json';
 import { Button, Tabs } from './components/ui';
 
@@ -487,8 +488,8 @@ export default function App() {
     });
   }, [source, draft, squad, tracks]);
 
-  const saveReport = (note: string, officialTime: string) => {
-    if (!source || !draft) return;
+  const saveReport = async (note: string, officialTime: string) => {
+    if (!source || !draft) return null;
     const madeAt = Date.now();
     const json = testReportJson({
       draft,
@@ -504,7 +505,10 @@ export default function App() {
       officialTime,
       madeAt,
     });
-    download(new Blob([json], { type: 'application/json' }), testReportName(madeAt));
+    const blob = new Blob([json], { type: 'application/json' });
+    const folder = await saveToReportFolder(blob, testReportName(madeAt));
+    if (folder === null) download(blob, testReportName(madeAt));
+    return folder;
   };
 
   const onSave = useCallback(

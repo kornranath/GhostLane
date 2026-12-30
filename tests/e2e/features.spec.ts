@@ -120,6 +120,8 @@ test('look: sunlight mode is remembered, and the logo leads back to the start pa
 });
 
 test('a test report downloads as one file with the marks and the note, and no athlete names', async ({ page }) => {
+  // A browser without folder access downloads the file.
+  await page.addInitScript(() => Reflect.deleteProperty(window, 'showDirectoryPicker'));
   await loadDemo(page);
   await page.getByTestId('open-report').click();
   await page.getByLabel('What went wrong').fill('k j space: ghost jumps');
@@ -133,4 +135,33 @@ test('a test report downloads as one file with the marks and the note, and no at
   expect(report.draft.runners[0].startFrame).not.toBeNull();
   expect(report.clip.pts.length).toBe(report.clip.frames);
   expect(text).not.toContain('Alex Rivera');
+});
+
+test('a test report goes into the chosen folder, which is asked for only once', async ({ page }) => {
+  // The browser's private file system stands in for a picked folder: the real picker cannot be clicked from a test.
+  await page.addInitScript(() => {
+    let asked = 0;
+    Object.assign(window, {
+      showDirectoryPicker: async () => {
+        asked++;
+        return (await navigator.storage.getDirectory()).getDirectoryHandle('training', { create: true });
+      },
+      timesAsked: () => asked,
+    });
+  });
+  await loadDemo(page);
+  await page.getByTestId('open-report').click();
+  for (let i = 0; i < 2; i++) {
+    await page.getByTestId('save-report').click();
+    await expect(page.getByRole('status')).toContainText('Saved to the folder “training”');
+    await page.waitForTimeout(1100); // the file name counts seconds
+  }
+  const files = await page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('training');
+    const names: string[] = [];
+    for await (const name of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) names.push(name);
+    return names;
+  });
+  expect(files).toHaveLength(2);
+  expect(await page.evaluate(() => (window as unknown as { timesAsked(): number }).timesAsked())).toBe(1);
 });

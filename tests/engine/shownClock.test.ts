@@ -70,11 +70,11 @@ describe('the lane the ghost runs in', () => {
   it('is exactly one lane wide, on the paint, and moves without a jump', () => {
     const lane = laneOnGround({ widthM: 1.2, seen: Array.from({ length: 30 }, (_, i) => ({ t: i / 3, middleM: 0.05 })) }, tappedLanes([line('start', 0, -0.3, 0.92, 30)], camera, time), 1)!;
     const at = (t: number) => laneMarkAt({ ...camera, lane }, 5, t)!;
+    const middle = (t: number) => (at(t).near.y + at(t).far.y) / 2;
     expect(at(1).near.y - at(1).far.y).toBeCloseTo(122, 0);
-    expect((at(1).near.y + at(1).far.y) / 2).toBeCloseTo(at(1).base.y, 6);
-    expect(at(1).base.y).toBeCloseTo(1000 - 31, 0);
-    expect(at(6).base.y).toBeCloseTo(1000 - 5, 0);
-    for (let t = 0; t < 9; t += 1 / 30) expect(Math.abs(at(t + 1 / 30).base.y - at(t).base.y)).toBeLessThan(2.5);
+    expect(middle(1)).toBeCloseTo(1000 - 31, 0);
+    expect(middle(6)).toBeCloseTo(1000 - 5, 0);
+    for (let t = 0; t < 9; t += 1 / 30) expect(Math.abs(middle(t + 1 / 30) - middle(t))).toBeLessThan(2.5);
     expect(laneOnGround(null, [], 1)).toBeNull();
   });
 

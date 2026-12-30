@@ -138,6 +138,10 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   ctx.save();
   ctx.globalAlpha = g.opacity;
 
+  // Beam and post lean as an upright thing does in this view, so that they run through a torso at the same distance.
+  const lean = at.lean ?? 0;
+  ctx.save();
+  ctx.transform(1, 0, -lean, 1, lean * b.y, 0);
   // Beam
   const beamW = Math.max(6, beamH * 0.12);
   const grad = ctx.createLinearGradient(0, b.y, 0, b.y - beamH * 1.15);
@@ -162,6 +166,8 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
     ctx.arc(b.x, b.y - beamH, 4.5, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  ctx.restore();
 
   // Glowing line across the lane, from edge to edge and no further: beyond them it looks like the neighbour's ghost too.
   ctx.lineCap = 'butt';
@@ -188,7 +194,7 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
     const row = g.row ?? 0;
     const top = (!g.underHud ? 4 : W < NARROW ? HUD_BOTTOM_NARROW : HUD_BOTTOM) + ((g.rows ?? 1) - 1) * ROW_H;
     ctx.globalAlpha = alpha;
-    drawPill(ctx, softClamp(b.x - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20) - row * ROW_H, pw, g, g.gapText);
+    drawPill(ctx, softClamp(b.x + lean * beamH * 1.15 - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20) - row * ROW_H, pw, g, g.gapText);
   }
   ctx.restore();
   return { onScreen };
