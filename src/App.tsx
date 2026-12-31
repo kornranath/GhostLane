@@ -767,17 +767,19 @@ export default function App() {
             const label = pill && gapLabel(pill);
             return [
               {
-                distanceM: state.d,
+                // Where this distance is seen in this clip's picture (see MeasureResult.startShiftM).
+                distanceM: state.d + (activeResult?.tracked?.startShiftM ?? 0) * Math.max(0, 1 - state.d / (setup?.event.distanceM ?? 1)),
                 color: ghost.color,
                 label: ghost.label,
                 // Several ghosts: their gaps are listed in the corner, and only the names stand on the track. Full labels would cover the runners.
                 gapText: hud ? null : label?.full ?? null,
-                edgeText: label?.short ?? null,
+                edgeText: hud ? null : label?.short ?? null,
                 gapColor: color,
                 opacity: state.opacity * opacity * fade,
                 heightM: ghost.heightM,
                 underHud: hud,
                 figure,
+                blocks: setup?.event.startType === 'blocks',
                 row: i,
                 rows: racing.length,
               },
@@ -941,7 +943,7 @@ export default function App() {
         </Button>
         <select
           aria-label="Load a demo clip"
-          className="h-11 w-[5.25rem] min-w-0 rounded-md border border-line bg-panel2 px-2 text-sm sm:w-auto"
+          className="h-11 w-24 min-w-0 rounded-md border border-line bg-panel2 px-2 text-sm sm:w-auto"
           value=""
           onChange={(e) => {
             const d = DEMOS.find((x) => x.id === e.target.value);
@@ -1004,7 +1006,14 @@ export default function App() {
                               <span className="max-sm:hidden">{eventLabel(draft.setup.event)} · </span>
                               {clock.tag}
                             </div>
-                            <div className="num text-2xl font-bold leading-tight sm:text-[2.1rem] sm:leading-none">{clock.text}</div>
+                            <div className="num text-2xl font-bold leading-tight sm:text-[2.1rem] sm:leading-none">
+                              {clock.text}
+                              {clock.tag === 'FINISH' && activeResult && <span className="ml-1.5 text-xs font-normal text-muted">{activeResult.formatted.uncertainty}</span>}
+                            </div>
+                            {clock.tag === 'FINISH' && activeResult && (
+                              // Grows over the quarter second after the finish: from the frame's time, so scrubbing shows the same.
+                              <div className="absolute bottom-0 left-0 h-1 bg-ink" style={{ width: `${100 * Math.min(1, (realTimeAt(frame)! - activeResult.totalTimeS) / 0.25)}%`, background: racing[0]?.color ?? undefined }} aria-hidden />
+                            )}
                           </div>
                         );
                       }}
@@ -1093,12 +1102,6 @@ export default function App() {
               ]}
             />
             <div key={tab} className="rail-scroll min-h-0 flex-1 overflow-y-auto">
-              <div className="truncate px-4 pt-3 text-[11px] text-muted" title={source.name}>
-                {source.name} · {source.fileFps.toFixed(source.fileFps % 1 ? 2 : 0)} fps · {source.timingMode === 'pts-table' ? 'frame times from file' : source.timingMode === 'synthetic' ? 'synthetic demo' : 'frame times measured'}
-              </div>
-              <button className="min-h-11 px-4 text-[11px] text-muted underline underline-offset-2 hover:text-ink" onClick={() => setModal('report')} data-testid="open-report">
-                Save a test report
-              </button>
               {tab === 'analyse' && (
                 <AnalysePanel
                   draft={draft}
@@ -1208,6 +1211,12 @@ export default function App() {
                 />
               )}
               {tab === 'results' && <ResultsPanel onAssign={toAnalyse} draft={draft} views={views} onSave={onSave} busy={busy} chartInDeck={chartInDeck} onSeekTime={seekTime} onPatch={patchExtras} onContact={markContact} onChanged={refreshSquad} />}
+              <div className="truncate px-4 pt-3 text-[11px] text-muted" title={source.name}>
+                {source.name} · {source.kind === 'synthetic' ? '' : `${source.fileFps.toFixed(source.fileFps % 1 ? 2 : 0)} fps · `} {source.timingMode === 'pts-table' ? 'frame times from file' : source.timingMode === 'synthetic' ? 'synthetic demo' : 'frame times measured'}
+              </div>
+              <button className="min-h-11 px-4 text-[11px] text-muted underline underline-offset-2 hover:text-ink" onClick={() => setModal('report')} data-testid="open-report">
+                Save a test report
+              </button>
             </div>
           </aside>
         </div>

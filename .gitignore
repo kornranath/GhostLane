@@ -17,3 +17,6 @@ tests/fixtures/*
 /*.mov
 /*.m4v
 /*.webm
+
+# The coach's own clips and their marks: never committed
+/training vids/

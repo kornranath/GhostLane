@@ -89,19 +89,12 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
   return (
     <Section title={name} right={<span className="micro">{eventLabel(event)}</span>}>
       <div className="mb-1 flex items-baseline gap-2" data-testid={`result-time-${v.index}`}>
-        <span className="num text-6xl font-bold leading-none tracking-tighter">{r.formatted.value}</span>
+        <span key={r.formatted.value} className="reveal num text-6xl font-bold leading-none tracking-tighter">{r.formatted.value}</span>
         <span className="num text-lg text-muted">{r.formatted.uncertainty} s</span>
       </div>
       <div className="mb-3 text-xs text-muted">
         {event.startType === 'flying' ? 'Fly line to finish, torso.' : 'Timed from first movement to torso crossing.'} ± is one frame at {Math.round(draft.setup.captureFps)} fps on each mark, combined.
       </div>
-      {/* People know official times, which start at the gun: beside the measured time, or it looks wrong. */}
-      {gunText && (
-        <p className="mb-3 text-sm" data-testid="gun-headline">
-          From the gun, as official clocks count: about <span className="num font-semibold">{gunText.value}</span> <span className="num text-muted">{gunText.uncertainty} s · est.</span>
-        </p>
-      )}
-
       {r.tracked && r.tracked.finishMarkOffS !== null && (
         <label className="mb-3 flex min-h-11 items-center gap-2 text-sm">
           <input type="checkbox" className="h-5 w-5" checked={!!v.runner.finishByMark} onChange={(e) => p.onPatch(v.index, { finishByMark: e.target.checked || undefined })} data-testid="finish-by-mark" />
@@ -221,6 +214,7 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
           </p>
         ))}
 
+      {/* Official times start at the gun: the estimate that compares with them. */}
       {gun && gunText && (
         <div className="mt-4 flex items-end justify-between gap-3 border-t border-line pt-4" data-testid="gun-time">
           <div>
@@ -233,6 +227,7 @@ function RunnerBlock({ p, v }: { p: Props; v: RunnerResultView }) {
           <NumberBox label="Reaction s" step="0.001" placeholder="0.16" value={v.runner.reactionS} valid={(x) => x >= 0 && x < 1} onChange={(reactionS) => p.onPatch(v.index, { reactionS })} />
         </div>
       )}
+
       <Steps p={p} v={v} r={r} />
       <ExportButtons v={v} r={r} name={name} label={label} draft={draft} />
     </Section>

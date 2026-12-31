@@ -94,7 +94,9 @@ export function placeGhost(cam: GroundCamera, s: number, t: number, heightM: num
     return edge ? { kind: 'edge', at, ...edge } : { kind: 'none' };
   }
   const top = { x: at.base.x, y: at.base.y - heightM * at.pxPerM };
-  const seen = Math.max(...[at.base, at.near, at.far, top].map((p) => depthIn(p, shown)));
+  // Zoomed into the torso, foot and head are both out of the picture while the ghost fills it: the middle counts too.
+  const middle = { x: at.base.x, y: at.base.y - 0.6 * heightM * at.pxPerM };
+  const seen = Math.max(...[at.base, at.near, at.far, top, middle].map((p) => depthIn(p, shown)));
   const leaving = 1 - smoothstep(0, 2.5 * inset, seen);
   const edge = leaving > 0 ? edgeArrow(cam, at, s, t, shown, refS, inset) : null;
   if (seen >= 0) return { kind: 'mark', at, leaving, edge };

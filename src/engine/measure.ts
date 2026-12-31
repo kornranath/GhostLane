@@ -61,6 +61,9 @@ export interface MeasuredRun {
   finishSuggestion: number | null;
   /** How far short of the finish line the runner is seen at the marked finish frame, when the mark cannot be right. */
   finishMarkShortM: number | null;
+  /** How much further on than in the curve the torso is seen at the start, m: fades to nothing at the finish. A ghost
+   *  drawn on this clip's picture adds it, or it trails the very runner it was measured from. */
+  startShiftM: number;
   /** How far the tracked torso reaches the finish line from the marked frame, real seconds (+ = later), when that is more
    *  than marking carefully explains. Null when they agree or nobody was seen crossing. */
   finishMarkOffS: number | null;
@@ -216,6 +219,8 @@ export function carriedOn(seen: readonly { t: number; d: number }[], distanceM: 
 const START_EARLY_LIMIT_S = 0.4;
 /** Tracked finish and marked frame further apart than this (real seconds) is pointed out. */
 const FINISH_OFF_LIMIT_S = 0.12;
+/** One frame at 25 or 30 fps, real seconds. */
+const START_SNAP_S = 0.045;
 /** Nobody has covered the first 10 m from rest in less (the best take 1.7 s after first moving): a late start mark. */
 const FASTEST_10M_S = 1.55;
 
@@ -408,7 +413,12 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   if (st === 'flying') {
     const c = crossingTime(0, inp.startFrame);
     t0 = c ?? t0Guess;
-  } else t0 = eventAt(inp.startFrame);
+  } else {
+    // A mark one frame off the first movement seen in the pictures is moved onto it, as the finish follows the tracked crossing.
+    const seenF = inp.finishByMark ? null : tracking.startSuggestion;
+    const near = seenF !== null && Math.abs(inp.frameTime(seenF) - inp.frameTime(inp.startFrame)) <= START_SNAP_S * slow;
+    t0 = eventAt(near ? seenF : inp.startFrame);
+  }
   const cF = crossingTime(D, inp.finishFrame);
   const finishSubFrame = !inp.finishByMark && cF !== null && !!lineFor(D);
   let finishMarkShortM: number | null = null;
@@ -430,26 +440,37 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
   if (!(T > 0)) return null;
   const finishSuggestion = cF !== null ? pts.findIndex((p) => p >= cF) : null;
 
-  const anchorTimes: { distanceM: number; tS: number }[] = [];
-  for (const d of [...anchorDistances].filter((d) => d > 0 && d < D)) {
-    const nearF = inp.anchors.find((a) => Math.abs(a.distanceM - d) < 1e-6)?.frame ?? lineFor(d)?.frame ?? null;
-    const guess = nearF ?? estimateFrameAt(seen, d, pts);
-    if (guess === null) continue;
-    const c = crossingTime(d, guess);
-    if (c !== null) anchorTimes.push({ distanceM: d, tS: (c - t0) / slow });
-  }
-
   // ---------- Curve ----------
   // Use everything tracked around the run (sampling keeps ~1 s either side) so the smoothed velocity at
   // the start and finish is an interior estimate, not a noisy filter edge.
   const lo = t0 - 1.0 * slow;
   const hi = tF + 1.0 * slow;
-  const raw = seen.filter((p) => p.t >= lo && p.t <= hi).map((p) => ({ t: (p.t - t0) / slow, d: p.d }));
+  let raw = seen.filter((p) => p.t >= lo && p.t <= hi).map((p) => ({ t: (p.t - t0) / slow, d: p.d }));
   if (raw.length < 4) return null;
   // Not tracked up to the marks: the marks themselves say where the runner was.
   if (raw[0].t > 0.15) raw.unshift({ t: 0, d: st === 'flying' || !ground ? 0 : START_TORSO_M });
   if (raw[raw.length - 1].t < T - 0.02) raw.push({ t: T, d: D });
-  const curveSm = smoothCurve(raw, T, D);
+  // From rest the torso is just behind the line. A crouched runner is often placed some decimetres further on (the pose
+  // point sits towards the shoulders), which made the first split read fast. The difference fades out towards the finish, which stays put.
+  let curveSm = smoothCurve(raw, T, D);
+  let startShiftM = 0;
+  if (st !== 'flying' && ground) {
+    const off = curveSm[0].d - START_TORSO_M;
+    startShiftM = Math.max(0, off);
+    if (off > 0) raw = raw.map((p) => ({ t: p.t, d: p.d - off * Math.max(0, Math.min(1, 1 - p.d / D)) }));
+  }
+  // Time to the coach's mark: what is left to the line is made up over the last 2 s, not smeared back over the early splits.
+  curveSm = smoothCurve(raw, T, D, inp.finishByMark ? Math.max(0, T - 2) : 0);
+  // Splits at marked lines come from the tracked crossing, of the line as this corrected curve places it.
+  const anchorTimes: { distanceM: number; tS: number }[] = [];
+  for (const d of [...anchorDistances].filter((d) => d > 0 && d < D)) {
+    const nearF = inp.anchors.find((a) => Math.abs(a.distanceM - d) < 1e-6)?.frame ?? lineFor(d)?.frame ?? null;
+    const guess = nearF ?? estimateFrameAt(seen, d, pts);
+    if (guess === null) continue;
+    const c = crossingTime(d + startShiftM * Math.max(0, 1 - d / D), guess);
+    if (c !== null) anchorTimes.push({ distanceM: d, tS: (c - t0) / slow });
+  }
+
   const fitPts = raw.filter((p) => p.t >= 0 && p.t <= T);
   const d0 = curveSm[0].d;
   let model: SprintModelParams;
@@ -523,6 +544,7 @@ function measureOnce(inp: MeasureInput): MeasuredRun | null {
     finishVideoS: tF,
     finishSubFrame,
     finishMarkShortM,
+    startShiftM,
     finishMarkOffS,
     startMarkEarlyS: null,
     markWarnings: [],
@@ -649,7 +671,7 @@ function runnerRelative(inp: MeasureInput, series: TorsoSeries, merged: ReturnTy
  * curve. Cropped to [0, T] and nudged (linearly in time, cm-level) so d(T) = D exactly, keeping the record
  * consistent with the measured finish time.
  */
-export function smoothCurve(raw: { t: number; d: number }[], T: number, D: number): CurvePoint[] {
+export function smoothCurve(raw: { t: number; d: number }[], T: number, D: number, rampFromS = 0): CurvePoint[] {
   const pts = [...raw].sort((a, b) => a.t - b.t);
   const ts: number[] = [];
   const ds: number[] = [];
@@ -678,5 +700,5 @@ export function smoothCurve(raw: { t: number; d: number }[], T: number, D: numbe
   for (let i = 0; i <= n; i++) out.push(sampleCurve(full, i / hz));
   if (out[out.length - 1].t < T - 1e-9) out.push(sampleCurve(full, T));
   const err = D - out[out.length - 1].d;
-  return out.map((p) => ({ t: p.t, d: p.d + err * (p.t / T), v: p.v }));
+  return out.map((p) => ({ t: p.t, d: p.d + err * (rampFromS ? Math.max(0, Math.min(1, (p.t - rampFromS) / (T - rampFromS))) : p.t / T), v: p.v }));
 }

@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { defineConfig, devices } from '@playwright/test';
 
 // The footage test needs a dev server; start it only when there is footage to test.
-const hasFootage = existsSync('tests/fixtures') && readdirSync('tests/fixtures').some((f) => /\.(mp4|mov|m4v|webm)$/i.test(f));
+const hasFootage = existsSync('training vids') && readdirSync('training vids').some((f) => /\.(mp4|mov|m4v|webm)$/i.test(f));
 
 // Own port, never reused: 4173 is Vite's default, so another project's preview may already be there and the
 // tests would silently run against the wrong app.

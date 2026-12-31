@@ -7,8 +7,8 @@ const pts = [0, 1 / 30, 2 / 30, 3 / 30, 4 / 30];
 const at = (frame: number, x: number): TrackPoint => ({ frame, t: pts[frame], box: { x: x - 20, y: 100, w: 40, h: 100 }, torso: { x, y: 136 }, footY: 200, source: 'detect', cost: 0 });
 const points = [at(1, 110), at(3, 130)];
 const det = (x: number, torso: boolean, h = 100): Detection => ({ box: { x: x - 20, y: 100, w: 40, h }, score: 1, ...(torso ? { torso: { x, y: 137 } } : {}) });
-const look = (dets: Detection[], pack: TrackPoint[][] = [points]) => {
-  const input: SecondLookInput = { points, pack, frames: [0, 1, 2, 3, 4], race: [0, 1, 2, 3, 4], pts, slowMo: 1, warp: () => (p) => p, detections: async () => dets };
+const look = (dets: Detection[], pack: TrackPoint[][] = [points], slowMo = 1) => {
+  const input: SecondLookInput = { points, pack, frames: [0, 1, 2, 3, 4], race: [0, 1, 2, 3, 4], pts, slowMo, warp: () => (p) => p, detections: async () => dets };
   return secondLook(input);
 };
 
@@ -22,6 +22,12 @@ describe('second look', () => {
     const [p] = await look([det(122, false)]);
     expect(p.torso).toEqual({ x: 122, y: 136 });
     expect(p.boxOnly).toBe(true);
+  });
+
+  it('carries on past the last reading, with body points only', async () => {
+    const after = async (torso: boolean) => (await look([det(140, torso)], [points], 0.5)).filter((p) => p.frame === 4).map((p) => p.torso.x);
+    expect(await after(true)).toEqual([140]);
+    expect(await after(false)).toEqual([]);
   });
 
   it('tries more window sizes only while too little of the race is read', async () => {

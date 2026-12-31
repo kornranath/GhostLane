@@ -1,7 +1,7 @@
 // Canvas renderers for the overlay. M2: pace line, calibration handles, loupe.
 // All drawing takes a transform from video pixels to canvas CSS pixels.
 
-import { drawFigure } from './ghostFigure';
+import { drawFigure, figurePose } from './ghostFigure';
 import type { CalibrationLine } from '../types';
 import { smoothstep, softClamp, type EdgeArrow, type GhostPlacement, type LaneMark } from './groundGhost';
 import type { ProjectedLine } from '../state/lines';
@@ -34,6 +34,8 @@ export interface PaceLineDraw {
   rows?: number;
   /** Draw the ghost as a runner's figure instead of a post (moving camera and track views). */
   figure?: boolean;
+  /** A start from blocks: the figure starts crouched. */
+  blocks?: boolean;
 }
 
 const POSTURE = 0.9;
@@ -124,7 +126,7 @@ export function drawGhost(ctx: CanvasRenderingContext2D, view: ViewTransform, p:
 }
 
 /**
- * Pace line: glowing perspective-angled line across the lane, translucent vertical beam, floating pill.
+ * Pace line: perspective-angled line across the lane, translucent vertical beam, floating pill.
  * @param post  moving camera: a solid post as well; the caller says how visible the pill is (pillOpacity)
  */
 export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform, at: LaneMark, g: PaceLineDraw, post = false, pillOpacity = 1): { onScreen: boolean } {
@@ -154,7 +156,7 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   if (!g.figure) ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
 
   // Solid post: readable when the lane is only a few pixels wide (long shots from the stand).
-  if (post && g.figure) drawFigure(ctx, b.x, b.y, beamH / POSTURE, at.ahead ?? 1, g.distanceM, g.color);
+  if (g.figure) drawFigure(ctx, b.x, b.y, Math.max(8, g.heightM * at.pxPerM * view.k), at.ahead ?? 1, g.distanceM, g.color, g.blocks);
   else if (post) {
     ctx.beginPath();
     ctx.moveTo(b.x, b.y);
@@ -173,23 +175,23 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
 
   ctx.restore();
 
-  // Glowing line across the lane, from edge to edge and no further: beyond them it looks like the neighbour's ghost too.
+  // The line across the lane, from edge to edge and no further: beyond them it looks like the neighbour's ghost too.
   ctx.lineCap = 'butt';
-  ctx.shadowColor = g.color;
-  ctx.shadowBlur = 14;
-  ctx.strokeStyle = hexA(g.color, 0.9);
-  ctx.lineWidth = Math.max(3, beamW * 0.5);
+  const figureH = Math.max(8, g.heightM * at.pxPerM * view.k);
+  const lineW = Math.max(3, beamW * 0.5);
   ctx.beginPath();
   ctx.moveTo(n.x, n.y);
   ctx.lineTo(f.x, f.y);
+  if (!g.figure) {
+    ctx.strokeStyle = 'rgba(8,10,15,0.8)';
+    ctx.lineWidth = lineW + 2;
+    ctx.stroke();
+  }
+  ctx.strokeStyle = g.color;
+  ctx.lineWidth = g.figure ? 1.5 : lineW;
+  ctx.globalAlpha = g.opacity * (g.figure ? 0.5 : 1);
   ctx.stroke();
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(n.x, n.y);
-  ctx.lineTo(f.x, f.y);
-  ctx.stroke();
+  ctx.globalAlpha = g.opacity;
 
   // Pill: kept inside the picture, and faded out as its ghost leaves it.
   const alpha = g.opacity * (post ? pillOpacity : smoothstep(-20, 0, Math.min(b.x, W - b.x)));
@@ -198,7 +200,17 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
     const row = g.row ?? 0;
     const top = (!g.underHud ? 4 : W < NARROW ? HUD_BOTTOM_NARROW : HUD_BOTTOM) + ((g.rows ?? 1) - 1) * ROW_H;
     ctx.globalAlpha = alpha;
-    drawPill(ctx, softClamp(b.x + lean * beamH * 1.15 - pw / 2, 4, W - pw - 4, 40), softClamp(b.y - beamH * 1.15 - LABEL_H - 6, top, H, 20) - row * ROW_H, pw, g, g.gapText);
+    // A post carries its tag above its tip; a figure just above its head, which is low in the blocks.
+    const head = g.figure ? figurePose(g.distanceM, g.blocks).head : null;
+    const tip = head ? { x: b.x + (at.ahead ?? 1) * head[0] * figureH, y: b.y - (head[1] + 0.07) * figureH } : { x: b.x + lean * beamH * 1.15, y: b.y - beamH * 1.15 };
+    const wanted = tip.y - LABEL_H - (head ? 10 : 6);
+    const y = softClamp(wanted, top, H, 20) - row * ROW_H;
+    const x = softClamp(tip.x - pw / 2, 4, W - pw - 4, 40);
+    if (head && Math.abs(y - wanted) < 8) {
+      ctx.fillStyle = g.color;
+      ctx.fillRect(tip.x - 0.5, y + LABEL_H, 1, tip.y - y - LABEL_H);
+    }
+    drawPill(ctx, x, y, pw, g, g.gapText);
   }
   ctx.restore();
   return { onScreen };

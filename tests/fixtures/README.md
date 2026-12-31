@@ -1,6 +1,6 @@
 # Real footage for the MediaPipe integration test (M3)
 
-Put one or more short sprint clips here (`.mp4`, `.mov`, `.m4v`, `.webm`). **They are git-ignored and
+Put one or more short sprint clips and their sidecars in `training vids/` at the project root (`.mp4`, `.mov`, `.m4v`, `.webm`). **They are git-ignored and
 never leave this machine** (the repository is public and athletes may be minors).
 
 `npm run test:e2e` then runs `tests/e2e/fixture.spec.ts` in Google Chrome (Playwright's own Chromium has

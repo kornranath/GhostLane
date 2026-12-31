@@ -105,21 +105,17 @@ input[type="range"].scrub::-moz-range-thumb { width: 14px; height: 32px; border-
 
 /* ---------- Start page ---------- */
 .lanes { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* The track runs beside and below the words, never through them. */
+.lanes { mask-image: linear-gradient(100deg, transparent 48%, #000 66%); }
+@media (max-width: 640px) { .lanes { display: none; } }
 .lanes line { stroke: color-mix(in srgb, var(--color-line) 72%, var(--color-muted)); }
-.streak { animation: run 5.2s cubic-bezier(0.32, 0, 0.7, 1) infinite; }
-.streak.late { animation-duration: 5.45s; }
-@keyframes run {
-  0% { transform: translateX(-45%); opacity: 0; }
-  8% { opacity: 1; }
-  78% { opacity: 1; }
-  92%, 100% { transform: translateX(135%); opacity: 0; }
-}
 .rise { animation: rise 0.28s ease-out both; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+/* A new result arrives: the time wipes up, Never counted up: no false times. */
+.reveal { animation: reveal 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+@keyframes reveal { from { clip-path: inset(100% 0 0 0); transform: translateY(14px); } to { clip-path: inset(0 0 0 0); } }
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-  .streak { animation: none; transform: translateX(30%); }
-  .streak.late { transform: translateX(22%); }
 }
 
 /* ---------- Layouts: desktop, phone portrait, phone landscape ---------- */

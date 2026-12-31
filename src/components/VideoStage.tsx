@@ -160,23 +160,26 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     ctx.clearRect(0, 0, w, h);
     const ov = overlayAtRef.current(shownFrame);
     if (ov.projected?.length) drawProjectedLines(ctx, v, ov.projected);
-    if (ov.geometry) for (const p of ov.paceLines) drawPaceLine(ctx, v, ov.geometry.at(p.distanceM), p);
+    // Nothing is drawn outside the picture. The part of the video that is on screen (zoomed in, that is less than the whole frame).
+    const a = toVideo(v, { x: 0, y: 0 });
+    const b = toVideo(v, { x: w, y: h });
+    const shown: Rect = { x0: Math.max(0, a.x), y0: Math.max(0, a.y), x1: Math.min(source.width, b.x), y1: Math.min(source.height, b.y) };
+    const p0 = toScreen(v, { x: shown.x0, y: shown.y0 });
+    const p1 = toScreen(v, { x: shown.x1, y: shown.y1 });
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+    ctx.clip();
+    if (ov.geometry) for (const p of ov.paceLines) {
+      const at = ov.geometry.at(p.distanceM);
+      drawPaceLine(ctx, v, { ...at, ahead: ov.geometry.at(p.distanceM + 1).base.x < at.base.x ? -1 : 1 }, p);
+    }
     else if (ov.ground && ov.paceLines.length) {
-      // The part of the video that is on screen (zoomed in, that is less than the whole frame).
-      const a = toVideo(v, { x: 0, y: 0 });
-      const b = toVideo(v, { x: w, y: h });
-      const shown: Rect = { x0: Math.max(0, a.x), y0: Math.max(0, a.y), x1: Math.min(source.width, b.x), y1: Math.min(source.height, b.y) };
-      const p0 = toScreen(v, { x: shown.x0, y: shown.y0 });
-      const p1 = toScreen(v, { x: shown.x1, y: shown.y1 });
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
-      ctx.clip();
       for (const p of ov.paceLines) {
         drawGhost(ctx, v, placeGhost(ov.ground.camera, p.distanceM, ov.ground.t, p.heightM, shown, ov.ground.runnerS, 22 / v.k), p);
       }
-      ctx.restore();
     }
+    ctx.restore();
     if (ov.track) drawTracking(ctx, v, ov.track);
     if (ov.seedMark) drawSeed(ctx, v, ov.seedMark);
     if (ov.showCalibration) drawCalibration(ctx, v, ov.calibration, ov.placing?.line ?? null, ov.placing?.end === 'far' ? loupeRef.current : null);

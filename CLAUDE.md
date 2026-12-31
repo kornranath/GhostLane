@@ -11,7 +11,7 @@ differs from the brief, with the reason.
 | `npm run dev` | Vite dev server |
 | `npm test` | Vitest engine tests (`tests/engine`) |
 | `npm run build` | `tsc -b` (strict) + Vite production build. Must be zero errors. |
-| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against a preview of `dist` on port 4183, plus the footage project (Google Chrome) when `tests/fixtures/` has clips. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
+| `npm run test:e2e` | Playwright smoke tests (desktop + Pixel 7 viewports) against a preview of `dist` on port 4183, plus the footage project (Google Chrome) when `training vids/` has clips. Run `npm run build` first. First-time setup: `npx playwright install chromium`. |
 
 ## Architecture
 
@@ -100,7 +100,7 @@ src/
                 App.tsx orchestrates session state, tracking runs + keyboard.
 scripts/        copy-mediapipe-wasm.mjs (predev/prebuild: node_modules → public/mediapipe/wasm, git-ignored)
 public/models/  efficientdet_lite0.tflite, pose_landmarker_lite.task (bundled; see README there)
-tests/engine/   Vitest; tests/e2e/ Playwright; tests/fixtures/ user-supplied footage (git-ignored)
+tests/engine/   Vitest; tests/e2e/ Playwright; training vids/ user-supplied footage and sidecars (git-ignored)
 ```
 
 ## Invariants (from brief §2–§3; never break these)
@@ -206,6 +206,10 @@ therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoF
 
 ## Design tokens
 
+**Rule (from the user): no AI slop.** No generic gradients, glows, glass panels, emoji or filler copy, and no decoration or
+animation that serves nothing. Every visual element says something about the timing or the race, in the broadcast and
+telemetry style the app already has. When in doubt, leave it out. Anyone who reviews or changes the design gets this rule.
+
 | Token | Value |
 |---|---|
 | bg | `#080A0F` |
@@ -302,6 +306,7 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
     frame times, the coach's note) to check code changes against. No video, pictures or athlete names; nothing is sent. The app
     does not learn from it by itself.
 
+39. **No glow on the ghost line and no beam behind the figure**, though the brief asks for a glow: the user's no-slop rule is newer.
 35. **The default ghost is a runner's figure** (render/ghostFigure.ts; brief's silhouette mode): torso on the ghost distance, stride from
     distance covered. The stride is drawn, not measured. No skeleton mode and no mode switch yet.
 36. **A typed target time counts from the gun** unless unticked: the reaction (the coach's, else 0.16 s) is taken off the ghost's time.
@@ -309,11 +314,19 @@ Tokens live in `src/index.css` (`@theme`). Min tap target 44 px.
     first 10 m take under 1.55 s is reported as late.
 38. **A new clip takes the last distance chosen**; on first use it must be chosen before tracking.
 
+40. **A start position measured too far forward is corrected** (measure.ts): from rest the torso is taken to be at -0.2 m at t = 0, the
+    difference fading to nothing at the finish. It brought the broadcast clip's splits from within 0.085 s of the official ones to 0.036 s
+    (one reference clip only). Ghosts drawn on that clip's picture add it back (`startShiftM`), so they stay on the torso.
+41. **The second look also carries on up to 0.15 s past both ends of a track**, body points only.
+
+42. **A start mark one frame off the detected first movement is timed from the detected frame** (measure.ts, at most 0.045 s
+    apart; off with "time to my mark"). The finish already follows the tracked crossing.
+
 ## Real-footage results (start and finish lines only; clips are git-ignored)
 
 | Clip | Coverage | Total | Reference | 10 m splits | Taps on any runner |
 |---|---|---|---|---|---|
-| Broadcast 100 m A, 25 fps | 0.93 | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.085 s of the official laser splits | 2 of 40 wrong, 3 lost |
+| Broadcast 100 m A, 25 fps | 0.93 | 9.43 ±0.06 | 9.434 (official 9.58 − 0.146 reaction) | within 0.036 s of the official laser splits | 2 of 40 wrong, 3 lost |
 | Broadcast 100 m B, 25 fps stored at 30 | 0.93 | 9.72 ±0.06 | official 9.90; times count from first movement, so they read lower | no reference; gaps to other lanes match official results within about 0.01 s with full-width lines | 62 of 62 right |
 | Stand video 100 m, 29.97 fps | 0.97 | 10.82 ±0.05 (the lane-3 runner; the winner reads 10.66 ±0.05) | winner 10.63 ±0.3 by eye | no reference | 1 of 38 wrong |
 

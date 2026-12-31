@@ -28,6 +28,8 @@ export interface TrackedDetails {
   finishSubFrame: boolean;
   /** What is wrong with the start or finish mark (also in the result's warnings). */
   markWarnings: string[];
+  /** See MeasureResult.startShiftM. */
+  startShiftM: number;
   /** See MeasureResult.finishMarkOffS. */
   finishMarkOffS: number | null;
   /** Solved moving camera, for drawing on the track. Holds functions: recomputed, never stored. */
@@ -198,6 +200,7 @@ export function computeTrackedResult(input: TrackedInput): RunnerResult | null {
       finishSuggestion: m.finishSuggestion,
       finishSubFrame: m.finishSubFrame,
       markWarnings: m.markWarnings,
+      startShiftM: m.startShiftM,
       finishMarkOffS: m.finishMarkOffS,
       trackCamera: m.trackCamera,
       t0VideoS: m.t0VideoS,

@@ -6,13 +6,13 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
-const FIXTURES = join(process.cwd(), 'tests', 'fixtures');
+const FIXTURES = join(process.cwd(), 'training vids');
 const clips = existsSync(FIXTURES) ? readdirSync(FIXTURES).filter((f) => /\.(mp4|mov|m4v|webm)$/i.test(f)) : [];
 const modelsPresent = ['efficientdet_lite0.tflite', 'pose_landmarker_lite.task'].every((m) => existsSync(join(process.cwd(), 'public', 'models', m)));
 
 // Always report something, so a missing clip or model shows up as a skip with its reason.
 test('footage and models are present', () => {
-  test.skip(clips.length === 0, 'No footage in tests/fixtures/: add a short sprint clip (see tests/fixtures/README.md).');
+  test.skip(clips.length === 0, 'No footage in "training vids/": add a short sprint clip (see tests/fixtures/README.md).');
   test.skip(!modelsPresent, 'Tracking models missing from public/models/ (efficientdet_lite0.tflite, pose_landmarker_lite.task).');
 });
 
@@ -22,8 +22,11 @@ test.describe('MediaPipe on real footage', () => {
 
   for (const clip of clips) {
     test(`detects a person with a torso point: ${clip}`, async ({ page }) => {
+      // A clip with marks is sampled inside its race: a long recording has nobody running at a quarter of its length.
+      const marksFile = join(FIXTURES, clip.replace(/\.[^.]+$/, '.json'));
+      const marks = existsSync(marksFile) ? (JSON.parse(readFileSync(marksFile, 'utf8')) as { startFrame?: number; finishFrame?: number }) : {};
       await page.goto('/');
-      const res = await page.evaluate(async (url) => {
+      const res = await page.evaluate(async ({ url, startFrame, finishFrame }) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const load = (m: string): Promise<any> => import(/* @vite-ignore */ m);
         const { VisionClient } = await load('/src/vision/visionClient.ts');
@@ -35,16 +38,22 @@ test.describe('MediaPipe on real footage', () => {
           v.onloadeddata = r;
           v.onerror = () => j(new Error('video failed to load'));
         });
+        let pts: number[] | null = null;
+        if (startFrame !== undefined && finishFrame !== undefined) {
+          const { readMp4Timing } = await load('/src/sources/mp4Pts.ts');
+          pts = (await readMp4Timing(new File([await (await fetch(url)).blob()], 'clip.mp4'))).pts;
+        }
         const out = [];
         for (const f of [0.25, 0.5, 0.75]) {
-          v.currentTime = v.duration * f;
+          const frame = pts ? Math.round(startFrame! + f * (finishFrame! - startFrame!)) : 0;
+          v.currentTime = pts ? (pts[frame]! + pts[frame + 1]!) / 2 : v.duration * f;
           await new Promise((r) => (v.onseeked = r));
           const { dets, ms } = await client.detect(0, await createImageBitmap(v), Math.max(1, Math.round(v.videoWidth / 320)));
           out.push({ at: f, n: dets.length, withTorso: dets.filter((d: { torso?: unknown }) => d.torso).length, ms: Math.round(ms) });
         }
         client.dispose();
         return { delegate: client.delegate, width: v.videoWidth, height: v.videoHeight, out };
-      }, `/tests/fixtures/${encodeURIComponent(clip)}`);
+      }, { url: `/training%20vids/${encodeURIComponent(clip)}`, startFrame: marks.startFrame, finishFrame: marks.finishFrame });
       test.info().annotations.push({ type: 'vision', description: JSON.stringify(res) });
       expect(res.out.filter((o) => o.withTorso > 0).length, JSON.stringify(res)).toBeGreaterThanOrEqual(2);
     });
@@ -121,7 +130,7 @@ test.describe('MediaPipe on real footage', () => {
             ),
           };
         },
-        { url: `/tests/fixtures/${encodeURIComponent(clip)}`, name: clip, spec },
+        { url: `/training%20vids/${encodeURIComponent(clip)}`, name: clip, spec },
       );
       // Real errors against the sidecar's reference, always reported (also when the test passes).
       const splits: { distanceM: number; timeS: number }[] = res.splits;

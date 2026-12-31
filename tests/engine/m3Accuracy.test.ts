@@ -1,3 +1,4 @@
+import { sampleCurve } from '../../src/engine/kinematics';
 // M3 end-to-end accuracy targets (brief §11) on synthetic clips: ground-truth boxes with injected noise,
 // jitter, dropouts and false positives stand in for detection; pan is estimated from real rendered pixels.
 
@@ -148,6 +149,16 @@ describe('M3 targets: panning 100 m @ 60 fps (lines at 0, 30, 60, 100 m)', () =>
     const forced = out.markedAt(A.finishFrame, A.startFrame, true)!;
     expect(forced.finishSubFrame).toBe(false);
     expect(Math.abs(forced.totalTimeS - out.run.totalTimeS)).toBeLessThanOrEqual(1 / 60);
+  });
+
+  it('says how far the drawn ghost has to be moved to stay on its runner', () => {
+    // The torso is where the curve plus the shift says, at the start; a finish time is not touched by it.
+    expect(out.run.startShiftM).toBeGreaterThanOrEqual(0);
+    expect(out.run.startShiftM).toBeLessThan(1);
+  });
+
+  it('keeps the split at a marked line and the curve in agreement', () => {
+    for (const s of out.run.splits.filter((q) => q.distanceM === 30 || q.distanceM === 60)) expect(Math.abs(sampleCurve(out.run.curve, s.timeS).d - s.distanceM)).toBeLessThan(0.3);
   });
 
   it('10 m splits within 0.05 s', () => {

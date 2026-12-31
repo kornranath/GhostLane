@@ -29,33 +29,11 @@ function Lanes() {
   const at = (i: number, x: number) => 330 + (i - 1) * 52 * (1 - x / 1900);
   return (
     <svg className="lanes" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid slice" aria-hidden>
-      <defs>
-        {['ink', 'ghost1'].map((c) => (
-          <linearGradient key={c} id={`streak-${c}`} x1="0" x2="1">
-            <stop offset="0" stopColor={`var(--color-${c})`} stopOpacity="0" />
-            <stop offset="1" stopColor={`var(--color-${c})`} />
-          </linearGradient>
-        ))}
-        <linearGradient id="lane-fade" x1="0" x2="1">
-          <stop offset="0" stopColor="#fff" stopOpacity="0.12" />
-          <stop offset="0.6" stopColor="#fff" />
-          <stop offset="1" stopColor="#fff" stopOpacity="0.5" />
-        </linearGradient>
-        <mask id="lane-mask">
-          <rect width="1200" height="700" fill="url(#lane-fade)" />
-        </mask>
-      </defs>
-      <g mask="url(#lane-mask)">
+      <g>
         {lanes.map((i) => (
           <line key={i} x1="0" x2="1200" y1={at(i, 0)} y2={at(i, 1200)} strokeWidth="2" />
         ))}
         <line x1="1010" x2="960" y1={at(0, 1010)} y2={at(7, 960)} strokeWidth="9" />
-        <g className="streak">
-          <polygon points={`0,${at(3.5, 0) - 1} 520,${at(3.5, 520) - 4} 520,${at(3.5, 520) + 4}`} fill="url(#streak-ghost1)" />
-        </g>
-        <g className="streak late">
-          <polygon points={`0,${at(4.5, 0) - 1} 520,${at(4.5, 520) - 4} 520,${at(4.5, 520) + 4}`} fill="url(#streak-ink)" />
-        </g>
       </g>
     </svg>
   );

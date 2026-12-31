@@ -5,50 +5,135 @@
 const CYCLE_M = 4.2;
 
 type Pt = [number, number];
+type Limb = [Pt, Pt, Pt];
+
+/** The set position in the blocks. */
+const SET: { hip: Pt; neck: Pt; head: Pt; legs: Limb[]; arms: Limb[] } = {
+  hip: [-0.14, 0.45],
+  neck: [0.14, 0.41],
+  head: [0.23, 0.42],
+  legs: [
+    [[-0.14, 0.45], [0.02, 0.26], [-0.13, 0.06]],
+    [[-0.14, 0.45], [-0.17, 0.2], [-0.38, 0.07]],
+  ],
+  arms: [
+    [[0.13, 0.4], [0.15, 0.22], [0.17, 0.03]],
+    [[0.13, 0.4], [0.11, 0.22], [0.11, 0.03]],
+  ],
+};
 
 /** Joints in body heights: x forwards, y up from the ground. The torso's middle is at x = 0. */
-export function figurePose(distanceM: number) {
+export function figurePose(distanceM: number, blocks = false) {
   const phase = ((distanceM / CYCLE_M) % 1) * 2 * Math.PI;
   // At the start the figure stands: the stride opens over the first metres.
   const open = Math.min(1, Math.max(0, distanceM / 3));
-  const hip: Pt = [-0.035, 0.52];
-  const neck: Pt = [0.045, 0.81];
-  const head: Pt = [0.075, 0.91];
-  const limb = (from: Pt, a: number, b: number, l1: number, l2: number): [Pt, Pt, Pt] => {
+  const limb = (from: Pt, a: number, b: number, l1: number, l2: number): Limb => {
     const mid: Pt = [from[0] + l1 * Math.sin(a), from[1] - l1 * Math.cos(a)];
     return [from, mid, [mid[0] + l2 * Math.sin(b), mid[1] - l2 * Math.cos(b)]];
   };
   const leg = (p: number) => {
     const thigh = open * 0.8 * Math.sin(p);
     // The knee folds most while the leg swings forward.
-    return limb(hip, thigh, thigh - open * (0.3 + 1.3 * Math.max(0, Math.cos(p))), 0.25, 0.25);
+    return limb([-0.035, 0.52], thigh, thigh - open * (0.3 + 1.3 * Math.max(0, Math.cos(p))), 0.25, 0.25);
   };
   const arm = (p: number) => {
     const upper = -open * 0.9 * Math.sin(p);
-    return limb(neck, upper, upper + 0.4 + open * 1.1, 0.16, 0.15);
+    return limb([0.04, 0.78], upper, upper + 0.4 + open * 1.1, 0.16, 0.15);
   };
-  return { hip, neck, head, legs: [leg(phase), leg(phase + Math.PI)], arms: [arm(phase), arm(phase + Math.PI)] };
+  const legs = [leg(phase), leg(phase + Math.PI)];
+  const arms = [arm(phase), arm(phase + Math.PI)];
+  // The lower foot stands on the track, but for a short flight between steps.
+  const low = Math.min(legs[0][2][1], legs[1][2][1]);
+  const drop = low - Math.min(low, 0.03 * open * Math.abs(Math.sin(phase)) + 0.012);
+  const down = ([x, y]: Pt): Pt => [x, y - drop];
+  const run = {
+    hip: down([-0.035, 0.52]),
+    neck: down([0.045, 0.8]),
+    head: down([0.08, 0.91]),
+    legs: legs.map((l) => l.map(down) as Limb),
+    arms: arms.map((l) => l.map(down) as Limb),
+  };
+  // Out of the blocks: from the set position (trunk level, hands down) up into the stride over the first 15 m.
+  const u = blocks ? Math.min(1, Math.max(0, distanceM / 15)) : 1;
+  if (u >= 1) return run;
+  const up = Math.sqrt(u) * (2 - Math.sqrt(u));
+  const mix = (p: Pt, q: Pt): Pt => [p[0] + (q[0] - p[0]) * up, p[1] + (q[1] - p[1]) * up];
+  const limbs = (from: Limb[], to: Limb[]) => from.map((l, i) => l.map((p, j) => mix(p, to[i][j])) as Limb);
+  return {
+    hip: mix(SET.hip, run.hip),
+    neck: mix(SET.neck, run.neck),
+    head: mix(SET.head, run.head),
+    legs: limbs(SET.legs, run.legs),
+    arms: limbs(SET.arms, run.arms),
+  };
 }
 
-export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: number, height: number, ahead: number, distanceM: number, color: string) {
-  const pose = figurePose(distanceM);
+let layer: HTMLCanvasElement | null = null;
+
+export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: number, height: number, ahead: number, distanceM: number, color: string, blocks = false) {
+  const pose = figurePose(distanceM, blocks);
+  // Drawn opaque on its own and laid over the picture in one go: limbs that cross must not show through each other.
+  if (!layer && typeof document !== 'undefined') layer = document.createElement('canvas');
+  const scale = Math.max(1, Math.hypot(ctx.getTransform().a, ctx.getTransform().b));
+  const left = footX - height * 0.75;
+  const top = footY - height * 1.15;
+  const off = layer?.getContext('2d');
+  if (!layer || !off) return;
+  layer.width = Math.ceil(height * 1.5 * scale);
+  layer.height = Math.ceil(height * 1.25 * scale);
+  off.setTransform(scale, 0, 0, scale, -left * scale, -top * scale);
+  off.lineJoin = 'round';
+
   const at = ([x, y]: Pt): Pt => [footX + ahead * x * height, footY - y * height];
-  const line = (points: Pt[], width: number) => {
-    ctx.beginPath();
-    points.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](...at(p)));
-    ctx.lineWidth = Math.max(1.5, width * height);
-    ctx.stroke();
+  /** A tapered piece between two joints; widths in body heights. */
+  const bone = (a: Pt, b: Pt, wa: number, wb: number, grow: number, fill: string) => {
+    const [p, q] = [at(a), at(b)];
+    const [ra, rb] = [Math.max(0.8, (wa * height) / 2) + grow, Math.max(0.8, (wb * height) / 2) + grow];
+    const n = Math.atan2(q[1] - p[1], q[0] - p[0]) + Math.PI / 2;
+    off.fillStyle = fill;
+    off.beginPath();
+    off.arc(p[0], p[1], ra, n, n + Math.PI);
+    off.arc(q[0], q[1], rb, n + Math.PI, n);
+    off.closePath();
+    off.fill();
   };
+  const legOf = (l: Limb, grow: number, fill: string) => {
+    bone(l[0], l[1], 0.095, 0.055, grow, fill);
+    bone(l[1], l[2], 0.06, 0.028, grow, fill);
+    bone(l[2], [l[2][0] + 0.065, l[2][1]], 0.032, 0.022, grow, fill);
+  };
+  const armOf = (l: Limb, grow: number, fill: string) => {
+    bone(l[0], l[1], 0.055, 0.038, grow, fill);
+    bone(l[1], l[2], 0.04, 0.024, grow, fill);
+  };
+  const trunk = (grow: number, fill: string) => {
+    bone(pose.neck, pose.hip, 0.15, 0.095, grow, fill);
+    const h = at(pose.head);
+    off.fillStyle = fill;
+    off.beginPath();
+    off.arc(h[0], h[1], Math.max(2, 0.068 * height) + grow, 0, 2 * Math.PI);
+    off.fill();
+  };
+  /** One layer of the body with a dark rim, so that it stands out from a track of any colour. */
+  const part = (draw: (grow: number, fill: string) => void, fill: string) => {
+    draw(1.5, '#080A0F');
+    draw(0, fill);
+  };
+  const far = /^#[0-9a-f]{6}$/i.test(color) ? `#${[1, 3, 5].map((i) => Math.round(parseInt(color.slice(i, i + 2), 16) * 0.55 + [8, 10, 15][(i - 1) / 2] * 0.45).toString(16).padStart(2, '0')).join('')}` : color;
+  part((g, f) => armOf(pose.arms[1], g, f), far);
+  part((g, f) => legOf(pose.legs[1], g, f), far);
+  part(trunk, color);
+  part((g, f) => legOf(pose.legs[0], g, f), color);
+  part((g, f) => armOf(pose.arms[0], g, f), color);
+
+  const alpha = ctx.globalAlpha;
   ctx.save();
-  ctx.globalAlpha *= 0.75;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  for (const limb of [...pose.arms, ...pose.legs]) line(limb, 0.055);
-  line([pose.hip, pose.neck], 0.13);
+  // Shadow where the feet are.
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
   ctx.beginPath();
-  ctx.arc(...at(pose.head), Math.max(2, 0.068 * height), 0, 2 * Math.PI);
+  ctx.ellipse(footX, footY, height * 0.18, Math.max(1.5, height * 0.028), 0, 0, 2 * Math.PI);
   ctx.fill();
+  ctx.globalAlpha = alpha * 0.6;
+  ctx.drawImage(layer, left, top, layer.width / scale, layer.height / scale);
   ctx.restore();
 }

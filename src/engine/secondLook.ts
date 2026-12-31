@@ -26,6 +26,10 @@ export interface SecondLookInput {
 
 /** A hole is filled from readings at most this far apart (real seconds). */
 const MAX_HOLE_S = 0.5;
+/** Past the ends of the track: the next reading may be this far from the last one, and the motion is taken from two
+ *  readings at least this far apart. */
+const END_REACH_S = 0.15;
+const END_BASE_S = 0.1;
 /** How far a reading may lie from the expected torso, in body heights, and how much its height may differ. */
 const REACH = 0.16;
 const HEIGHT = [0.7, 1.4];
@@ -52,10 +56,23 @@ export async function secondLook(input: SecondLookInput): Promise<TrackPoint[]> 
   const tooLittle = () => input.race.filter((f) => read.has(f)).length < ENOUGH * input.race.length;
   let done = 0;
   const look = async (f: number, sizes: readonly number[]) => {
-    const after = points.findIndex((p) => p.frame > f);
-    const a = points[after - 1];
-    const b = points[after];
-    if (!a || !b || (pts[b.frame] - pts[a.frame]) / slowMo > MAX_HOLE_S) return;
+    let a: TrackPoint;
+    let b: TrackPoint;
+    if (f > points[0].frame && f < points[points.length - 1].frame) {
+      const after = points.findIndex((p) => p.frame > f);
+      a = points[after - 1];
+      b = points[after];
+      if ((pts[b.frame] - pts[a.frame]) / slowMo > MAX_HOLE_S) return;
+    } else {
+      // Before the first or after the last reading: carried on from the nearest one and one a little further in, which
+      // includes what has just been found out here.
+      const all = [...points, ...found.values()].sort((p, q) => p.frame - q.frame);
+      const late = f > points[0].frame;
+      const near = late ? all[all.length - 1] : all[0];
+      const inner = (late ? [...all].reverse() : all).find((p) => Math.abs(pts[p.frame] - pts[near.frame]) / slowMo >= END_BASE_S);
+      if (!inner || Math.abs(pts[f] - pts[near.frame]) / slowMo > END_REACH_S) return;
+      [a, b] = late ? [inner, near] : [near, inner];
+    }
     const u = (pts[f] - pts[a.frame]) / (pts[b.frame] - pts[a.frame]);
     const wa = input.warp(a.frame, f);
     const wb = input.warp(b.frame, f);
@@ -87,7 +104,8 @@ export async function secondLook(input: SecondLookInput): Promise<TrackPoint[]> 
       }
       if (best) break;
     }
-    const d = best ?? plain;
+    const inside = f > points[0].frame && f < points[points.length - 1].frame;
+    const d = best ?? (inside ? plain : null);
     if (!d) return;
     const at = d.torso ?? boxTorso(d);
     // A box without body points is shown but not measured, so it does not count as read.
@@ -97,6 +115,13 @@ export async function secondLook(input: SecondLookInput): Promise<TrackPoint[]> 
   for (const f of holes) {
     input.onProgress?.(++done, holes.length);
     await look(f, WINDOWS);
+  }
+  // Then outwards from both ends, nearest first.
+  if (points.length > 1) {
+    const first = points[0].frame;
+    const last = points[points.length - 1].frame;
+    for (const f of input.frames.filter((g) => g > last)) await look(f, WINDOWS);
+    for (const f of input.frames.filter((g) => g < first).reverse()) await look(f, WINDOWS);
   }
   if (tooLittle()) for (const f of holes) if (!read.has(f)) await look(f, MORE_WINDOWS);
   return [...found.values()].sort((p, q) => p.frame - q.frame);
