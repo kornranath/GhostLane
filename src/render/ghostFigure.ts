@@ -70,24 +70,50 @@ export function figurePose(distanceM: number, blocks = false) {
 
 let layer: HTMLCanvasElement | null = null;
 
-export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: number, height: number, ahead: number, distanceM: number, color: string, blocks = false) {
+/** Half the width of hips and shoulders, body heights. */
+const HIP_HALF = 0.055;
+const SHOULDER_HALF = 0.11;
+
+/**
+ * How the figure stands in the picture: the screen step for one body height forwards (along the lane) and for one
+ * across it (away from the camera), and the upright's lean. With both, it turns as the runner does while the camera pans.
+ */
+export interface Stance {
+  fx: number;
+  fy: number;
+  lean: number;
+  sx: number;
+  sy: number;
+}
+
+/** A joint (body heights: x forwards, y up, z away from the camera) on the screen. `height` is the figure's height in screen pixels. */
+export function figurePoint([x, y]: Pt, footX: number, footY: number, height: number, s: Stance, z = 0): Pt {
+  return [footX + x * s.fx + y * s.lean * height + z * s.sx, footY + x * s.fy - y * height + z * s.sy];
+}
+
+export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: number, height: number, stance: Stance, distanceM: number, color: string, blocks = false) {
   const pose = figurePose(distanceM, blocks);
   // Drawn opaque on its own and laid over the picture in one go: limbs that cross must not show through each other.
   if (!layer && typeof document !== 'undefined') layer = document.createElement('canvas');
   const scale = Math.max(1, Math.hypot(ctx.getTransform().a, ctx.getTransform().b));
-  const left = footX - height * 0.75;
-  const top = footY - height * 1.15;
+  const at = (p: Pt, z = 0): Pt => figurePoint(p, footX, footY, height, stance, z);
+  // The layer holds every joint, however the lane runs across the picture.
+  const joints = [pose.hip, pose.neck, pose.head, ...pose.legs.flat(), ...pose.arms.flat(), [0, 0] as Pt].flatMap((p) => [at(p, -SHOULDER_HALF), at(p, SHOULDER_HALF)]);
+  const pad = height * 0.16 + 3;
+  const left = Math.min(...joints.map((p) => p[0])) - pad;
+  const top = Math.min(...joints.map((p) => p[1])) - pad;
+  const right = Math.max(...joints.map((p) => p[0])) + pad;
+  const bottom = Math.max(...joints.map((p) => p[1])) + pad;
   const off = layer?.getContext('2d');
   if (!layer || !off) return;
-  layer.width = Math.ceil(height * 1.5 * scale);
-  layer.height = Math.ceil(height * 1.25 * scale);
+  layer.width = Math.ceil((right - left) * scale);
+  layer.height = Math.ceil((bottom - top) * scale);
   off.setTransform(scale, 0, 0, scale, -left * scale, -top * scale);
   off.lineJoin = 'round';
 
-  const at = ([x, y]: Pt): Pt => [footX + ahead * x * height, footY - y * height];
   /** A tapered piece between two joints; widths in body heights. */
-  const bone = (a: Pt, b: Pt, wa: number, wb: number, grow: number, fill: string) => {
-    const [p, q] = [at(a), at(b)];
+  const bone = (a: Pt, b: Pt, wa: number, wb: number, grow: number, fill: string, za = 0, zb = za) => {
+    const [p, q] = [at(a, za), at(b, zb)];
     const [ra, rb] = [Math.max(0.8, (wa * height) / 2) + grow, Math.max(0.8, (wb * height) / 2) + grow];
     const n = Math.atan2(q[1] - p[1], q[0] - p[0]) + Math.PI / 2;
     off.fillStyle = fill;
@@ -97,17 +123,27 @@ export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: 
     off.closePath();
     off.fill();
   };
-  const legOf = (l: Limb, grow: number, fill: string) => {
-    bone(l[0], l[1], 0.095, 0.055, grow, fill);
-    bone(l[1], l[2], 0.06, 0.028, grow, fill);
-    bone(l[2], [l[2][0] + 0.065, l[2][1]], 0.032, 0.022, grow, fill);
+  const legOf = (l: Limb, z: number, grow: number, fill: string) => {
+    bone(l[0], l[1], 0.095, 0.055, grow, fill, z);
+    bone(l[1], l[2], 0.06, 0.028, grow, fill, z);
+    bone(l[2], [l[2][0] + 0.065, l[2][1]], 0.032, 0.022, grow, fill, z);
   };
-  const armOf = (l: Limb, grow: number, fill: string) => {
-    bone(l[0], l[1], 0.055, 0.038, grow, fill);
-    bone(l[1], l[2], 0.04, 0.024, grow, fill);
+  const armOf = (l: Limb, z: number, grow: number, fill: string) => {
+    bone(l[0], l[1], 0.055, 0.038, grow, fill, z);
+    bone(l[1], l[2], 0.04, 0.024, grow, fill, z);
   };
   const trunk = (grow: number, fill: string) => {
+    // Shoulders, hips and the two flanks: seen from in front it is broad, from the side it closes to one bone.
     bone(pose.neck, pose.hip, 0.15, 0.095, grow, fill);
+    for (const z of [-1, 1]) bone(pose.neck, pose.hip, 0.07, 0.06, grow, fill, z * SHOULDER_HALF * 0.8, z * HIP_HALF);
+    bone(pose.neck, pose.neck, 0.07, 0.07, grow, fill, -SHOULDER_HALF, SHOULDER_HALF);
+    bone(pose.hip, pose.hip, 0.08, 0.08, grow, fill, -HIP_HALF, HIP_HALF);
+    const quad = [at(pose.neck, -SHOULDER_HALF * 0.8), at(pose.neck, SHOULDER_HALF * 0.8), at(pose.hip, HIP_HALF), at(pose.hip, -HIP_HALF)];
+    off.fillStyle = fill;
+    off.beginPath();
+    quad.forEach(([x, y], i) => (i ? off.lineTo(x, y) : off.moveTo(x, y)));
+    off.closePath();
+    off.fill();
     const h = at(pose.head);
     off.fillStyle = fill;
     off.beginPath();
@@ -120,18 +156,18 @@ export function drawFigure(ctx: CanvasRenderingContext2D, footX: number, footY: 
     draw(0, fill);
   };
   const far = /^#[0-9a-f]{6}$/i.test(color) ? `#${[1, 3, 5].map((i) => Math.round(parseInt(color.slice(i, i + 2), 16) * 0.55 + [8, 10, 15][(i - 1) / 2] * 0.45).toString(16).padStart(2, '0')).join('')}` : color;
-  part((g, f) => armOf(pose.arms[1], g, f), far);
-  part((g, f) => legOf(pose.legs[1], g, f), far);
+  part((g, f) => armOf(pose.arms[1], SHOULDER_HALF, g, f), far);
+  part((g, f) => legOf(pose.legs[1], HIP_HALF, g, f), far);
   part(trunk, color);
-  part((g, f) => legOf(pose.legs[0], g, f), color);
-  part((g, f) => armOf(pose.arms[0], g, f), color);
+  part((g, f) => legOf(pose.legs[0], -HIP_HALF, g, f), color);
+  part((g, f) => armOf(pose.arms[0], -SHOULDER_HALF, g, f), color);
 
   const alpha = ctx.globalAlpha;
   ctx.save();
   // Shadow where the feet are.
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
   ctx.beginPath();
-  ctx.ellipse(footX, footY, height * 0.18, Math.max(1.5, height * 0.028), 0, 0, 2 * Math.PI);
+  ctx.ellipse(footX, footY, height * 0.18, Math.max(1.5, height * 0.028), Math.atan(stance.fy / (stance.fx || 1e-6)), 0, 2 * Math.PI);
   ctx.fill();
   ctx.globalAlpha = alpha * 0.6;
   ctx.drawImage(layer, left, top, layer.width / scale, layer.height / scale);

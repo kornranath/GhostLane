@@ -1,9 +1,9 @@
 // Canvas renderers for the overlay. M2: pace line, calibration handles, loupe.
 // All drawing takes a transform from video pixels to canvas CSS pixels.
 
-import { drawFigure, figurePose } from './ghostFigure';
+import { drawFigure, figurePoint, figurePose, type Stance } from './ghostFigure';
 import type { CalibrationLine } from '../types';
-import { smoothstep, softClamp, type EdgeArrow, type GhostPlacement, type LaneMark } from './groundGhost';
+import { HALF_LANE_M, smoothstep, softClamp, type EdgeArrow, type GhostPlacement, type LaneMark } from './groundGhost';
 import type { ProjectedLine } from '../state/lines';
 
 export interface ViewTransform {
@@ -155,9 +155,18 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   ctx.fillStyle = grad;
   if (!g.figure) ctx.fillRect(b.x - beamW / 2, b.y - beamH * 1.15, beamW, beamH * 1.15);
 
+  // The figure heads where the lane goes: its forward step is a body height of ground along the lane, as seen here. A
+  // level step is never seen much longer than an upright one, so a poor camera solve cannot stretch the figure far.
+  const figureH = Math.max(8, g.heightM * at.pxPerM * view.k);
+  const fwd = at.forward ?? { x: at.pxPerM, y: 0 };
+  const scale = Math.min(figureH / Math.max(1e-6, at.pxPerM), (1.3 * figureH) / Math.max(1e-6, Math.hypot(fwd.x, fwd.y)));
+  // Across the lane: its two edges, away from the camera. Without them (a tripod line) the figure is seen from the side.
+  const across = Math.hypot(f.x - n.x, f.y - n.y);
+  const side = across > 0 ? Math.min(figureH, (across * g.heightM) / (2 * HALF_LANE_M)) / across : 0;
+  const stance: Stance = { fx: fwd.x * scale, fy: fwd.y * scale, lean, sx: (f.x - n.x) * side, sy: (f.y - n.y) * side };
+
   // Solid post: readable when the lane is only a few pixels wide (long shots from the stand).
-  if (g.figure) drawFigure(ctx, b.x, b.y, Math.max(8, g.heightM * at.pxPerM * view.k), at.ahead ?? 1, g.distanceM, g.color, g.blocks);
-  else if (post) {
+  if (!g.figure && post) {
     ctx.beginPath();
     ctx.moveTo(b.x, b.y);
     ctx.lineTo(b.x, b.y - beamH);
@@ -174,10 +183,10 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
   }
 
   ctx.restore();
+  if (g.figure) drawFigure(ctx, b.x, b.y, figureH, stance, g.distanceM, g.color, g.blocks);
 
   // The line across the lane, from edge to edge and no further: beyond them it looks like the neighbour's ghost too.
   ctx.lineCap = 'butt';
-  const figureH = Math.max(8, g.heightM * at.pxPerM * view.k);
   const lineW = Math.max(3, beamW * 0.5);
   ctx.beginPath();
   ctx.moveTo(n.x, n.y);
@@ -202,7 +211,8 @@ export function drawPaceLine(ctx: CanvasRenderingContext2D, view: ViewTransform,
     ctx.globalAlpha = alpha;
     // A post carries its tag above its tip; a figure just above its head, which is low in the blocks.
     const head = g.figure ? figurePose(g.distanceM, g.blocks).head : null;
-    const tip = head ? { x: b.x + (at.ahead ?? 1) * head[0] * figureH, y: b.y - (head[1] + 0.07) * figureH } : { x: b.x + lean * beamH * 1.15, y: b.y - beamH * 1.15 };
+    const headAt = head && figurePoint([head[0], head[1] + 0.07], b.x, b.y, figureH, stance);
+    const tip = headAt ? { x: headAt[0], y: headAt[1] } : { x: b.x + lean * beamH * 1.15, y: b.y - beamH * 1.15 };
     const wanted = tip.y - LABEL_H - (head ? 10 : 6);
     const y = softClamp(wanted, top, H, 20) - row * ROW_H;
     const x = softClamp(tip.x - pw / 2, 4, W - pw - 4, 40);

@@ -172,7 +172,8 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     ctx.clip();
     if (ov.geometry) for (const p of ov.paceLines) {
       const at = ov.geometry.at(p.distanceM);
-      drawPaceLine(ctx, v, { ...at, ahead: ov.geometry.at(p.distanceM + 1).base.x < at.base.x ? -1 : 1 }, p);
+      const next = ov.geometry.at(p.distanceM + 1);
+      drawPaceLine(ctx, v, { ...at, forward: { x: next.base.x - at.base.x, y: next.base.y - at.base.y } }, p);
     }
     else if (ov.ground && ov.paceLines.length) {
       for (const p of ov.paceLines) {
