@@ -39,6 +39,8 @@ interface Props {
   steps: { label: string; done: boolean }[];
 }
 
+const NEW_ATHLETE = '__new';
+
 export function AnalysePanel(p: Props) {
   const { draft, updateDraft } = p;
   const setup = draft.setup;
@@ -232,7 +234,7 @@ export function AnalysePanel(p: Props) {
               aria-label={`Athlete for runner ${i + 1}`}
               className={`${inputCls} !min-h-9`}
               value={r.athleteId ?? ''}
-              onChange={(e) => updateRunner(i, { athleteId: e.target.value || null, savedRunId: undefined })}
+              onChange={(e) => (e.target.value === NEW_ATHLETE ? p.openSquad() : updateRunner(i, { athleteId: e.target.value || null, savedRunId: undefined }))}
             >
               <option value="">Unassigned</option>
               {p.athletes.map((a) => (
@@ -240,6 +242,7 @@ export function AnalysePanel(p: Props) {
                   {a.name}
                 </option>
               ))}
+              <option value={NEW_ATHLETE}>New athlete…</option>
             </select>
             {draft.runners.length > 1 && (
               <Button variant="ghost" aria-label={`Remove runner ${i + 1}`} className="!min-h-9 !min-w-9" onClick={() => {

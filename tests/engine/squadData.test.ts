@@ -19,6 +19,18 @@ const run = (id: string, athleteId: string, vmax: number, updatedAt = 1): Run =>
 };
 const pr = (athleteId: string, runId: string, updatedAt = 1, previousRunIds: string[] = []): PersonalRecord => ({ key: prKey(athleteId, event), athleteId, event, runId, approvedAt: updatedAt, previousRunIds, updatedAt });
 
+describe('demo athletes with real runs', () => {
+  const demoAthlete = { ...athlete('demo'), isDemo: true };
+  const data: SquadData = { athletes: [demoAthlete], runs: [run('real', 'demo', 9), { ...run('made-up', 'demo', 10), isDemo: true }], prs: [pr('demo', 'real')] };
+
+  it('go into a backup with the athlete they were filed under, without the made-up ones', () => {
+    const b = parseBackup(JSON.stringify(makeBackup(data)));
+    expect(b.athletes.map((a) => [a.id, a.isDemo])).toEqual([['demo', undefined]]);
+    expect(b.runs.map((r) => r.id)).toEqual(['real']);
+    expect(b.prs).toHaveLength(1);
+  });
+});
+
 describe('backup', () => {
   const data: SquadData = { athletes: [athlete('a'), athlete('b'), { ...athlete('demo'), isDemo: true }], runs: [run('r1', 'a', 9), run('r2', 'b', 10)], prs: [pr('a', 'r1'), pr('b', 'r2')] };
 

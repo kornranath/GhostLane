@@ -7,6 +7,7 @@ import type { CalibrationLine } from '../types';
 import type { PaceLineGeometry } from '../render/paceLineGeometry';
 import { drawCalibration, drawGhost, drawLoupe, drawPaceLine, drawProjectedLines, drawSeed, drawTracking, HANDLE_RADIUS, toScreen, toVideo, type PaceLineDraw, type TrackDraw, type ViewTransform } from '../render/ghostRig';
 import { placeGhost, type GroundCamera, type Rect } from '../render/groundGhost';
+import { followView, type Followed } from '../render/followView';
 import type { LineEnd, Placing, ProjectedLine } from '../state/lines';
 
 export interface StageOverlay {
@@ -27,6 +28,8 @@ export interface StageOverlay {
   track?: TrackDraw | null;
   /** Next tap picks the runner to track. */
   seeding?: boolean;
+  /** Keep these large in the picture (see followView); null or absent: the view the user chose. */
+  follow?: Followed[] | null;
 }
 
 interface Props {
@@ -42,6 +45,8 @@ interface Props {
   onSeed?: (p: { x: number; y: number }) => void;
   /** Torso keyframe set by tap or drag at the current frame (keyframe edit mode). */
   onTorso?: (p: { x: number; y: number }) => void;
+  /** The user zoomed or moved the picture themselves: following ends, from the view it had. */
+  onOwnView?: () => void;
   children?: ReactNode;
 }
 
@@ -53,7 +58,7 @@ type Drag =
   | { kind: 'pan'; pointerId: number; startX: number; startY: number; panX: number; panY: number }
   | null;
 
-export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, onSeed, onTorso, children }: Props) {
+export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, onSeed, onTorso, onOwnView, children }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -119,8 +124,10 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     const ty0 = (size.h - source.height * k) / 2;
     return { k, tx: tx0 + pan.x, ty: ty0 + pan.y };
   })();
+  /** The view of the picture as last drawn: the followed one, or `view`. */
   const viewRef = useRef(view);
-  viewRef.current = view;
+  const chosenRef = useRef(view);
+  chosenRef.current = view;
 
   useLayoutEffect(() => {
     source.element.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.k})`;
@@ -139,8 +146,13 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
       }
     };
     fit(c);
-    const v = viewRef.current;
     const shot = source.grab?.() ?? null;
+    // The view belongs to the frame shown, like everything drawn on it.
+    const next = shot ? shot.frame : drawnRef.current?.source === source ? drawnRef.current.frame : source.currentFrame();
+    const ov = overlayAtRef.current(next);
+    const v = (ov.follow && followView(ov.follow, w, h, source.width, source.height)) || chosenRef.current;
+    viewRef.current = v;
+    source.element.style.transform = `translate(${v.tx}px, ${v.ty}px) scale(${v.k})`;
     const pic = pictureRef.current;
     if (pic && shot) {
       fit(pic);
@@ -158,7 +170,6 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     const ctx = c.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    const ov = overlayAtRef.current(shownFrame);
     if (ov.projected?.length) drawProjectedLines(ctx, v, ov.projected);
     // Nothing is drawn outside the picture. The part of the video that is on screen (zoomed in, that is less than the whole frame).
     const a = toVideo(v, { x: 0, y: 0 });
@@ -199,6 +210,18 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
 
   // ---------------- Pointer interaction ----------------
 
+  /** Takes over from a followed view: zoom and pan become what is on screen now. */
+  const takeOver = () => {
+    const v = viewRef.current;
+    const k0 = Math.min(size.w / source.width, size.h / source.height);
+    const own = { zoom: v.k / k0, pan: { x: v.tx - (size.w - source.width * v.k) / 2, y: v.ty - (size.h - source.height * v.k) / 2 } };
+    if (!overlayAtRef.current(Number(canvasRef.current?.dataset.frame)).follow) return { zoom, pan };
+    setZoom(own.zoom);
+    setPan(own.pan);
+    onOwnView?.();
+    return own;
+  };
+
   const local = (e: React.PointerEvent | WheelEvent) => {
     const r = wrapRef.current!.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
@@ -227,7 +250,8 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     (e.target as Element).setPointerCapture?.(e.pointerId);
     if (pointers.current.size === 2) {
       const [a, b] = [...pointers.current.values()];
-      pinch.current = { d: Math.hypot(a.x - b.x, a.y - b.y), zoom, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, pan: { ...pan } };
+      const own = takeOver();
+      pinch.current = { d: Math.hypot(a.x - b.x, a.y - b.y), zoom: own.zoom, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, pan: { ...own.pan } };
       drag.current = null;
       setLoupeAt(null);
       return;
@@ -316,8 +340,8 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const p = local(e);
-      const z = Math.max(1, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015)));
-      zoomAround(z, p.x, p.y, zoom, pan);
+      const own = takeOver();
+      zoomAround(Math.max(1, Math.min(8, own.zoom * Math.exp(-e.deltaY * 0.0015))), p.x, p.y, own.zoom, own.pan);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -337,7 +361,20 @@ export function VideoStage({ source, overlay, overlayAt, onLineDrag, onPlace, on
       <div ref={mediaRef} className="absolute inset-0" />
       <canvas ref={pictureRef} className="pointer-events-none absolute inset-0 h-full w-full" hidden={!source.grab} data-testid="picture" />
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="overlay" />
-      {zoom > 1 && (
+      {overlay.follow?.length ? (
+        <button
+          className="micro absolute bottom-2 left-2 z-10 min-h-11 rounded bg-black/70 px-3 !text-ink"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => {
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+            onOwnView?.();
+          }}
+          data-testid="whole-picture"
+        >
+          Whole picture
+        </button>
+      ) : zoom > 1 && (
         <button
           className="micro absolute bottom-2 left-2 z-10 min-h-9 rounded bg-black/70 px-2 !text-ink"
           onPointerDown={(e) => e.stopPropagation()}

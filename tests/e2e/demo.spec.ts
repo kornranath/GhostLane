@@ -4,7 +4,27 @@ async function loadDemo(page: Page) {
   await page.goto('/');
   await page.getByTestId('load-demo').click();
   await expect(page.getByTestId('result-time-0')).toBeVisible();
+  await rewind(page);
 }
+
+/** The demo opens playing: stop it and go back to the first frame. */
+async function rewind(page: Page) {
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await page.getByLabel('Scrub frames').fill('0');
+  await expect(page.getByTestId('frame-label')).toContainText('frame 1/616');
+}
+
+test('demo opens playing, close on the runner, until the user asks for the whole picture', async ({ page }) => {
+  await page.goto('/');
+  await page.getByTestId('load-demo').click();
+  await expect(page.getByTestId('frame-label')).not.toContainText('frame 1/616');
+  const clip = page.getByTestId('stage').getByLabel('Clip');
+  const zoomed = await clip.evaluate((el) => new DOMMatrix((el as HTMLElement).style.transform).a);
+  await page.getByTestId('whole-picture').click();
+  await expect(page.getByTestId('whole-picture')).toHaveCount(0);
+  const whole = await clip.evaluate((el) => new DOMMatrix((el as HTMLElement).style.transform).a);
+  expect(zoomed).toBeGreaterThan(1.8 * whole);
+});
 
 /** Number of non-transparent pixels on the overlay canvas. */
 async function overlayInk(page: Page): Promise<number> {

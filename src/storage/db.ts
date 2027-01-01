@@ -6,6 +6,7 @@ import type { AnalysisDraft, Athlete, EventKey, PersonalRecord, Run } from '../t
 import type { TrackingData } from '../engine/trackingPipeline';
 import { prKey } from '../types';
 import { isCurrentTrack } from './trackCache';
+import { realOwners } from '../state/backup';
 
 export const DB_NAME = 'ghostlane';
 export const DB_VERSION = 2;
@@ -219,7 +220,17 @@ export async function deleteDraft(fingerprint: string): Promise<void> {
 export async function removeDemoData(): Promise<void> {
   const d = await db();
   const tx = d.transaction(['athletes', 'runs', 'prs', 'drafts', 'tracks'], 'readwrite');
-  for (const store of ['athletes', 'runs', 'prs'] as const) {
+  // Nothing real is left without its athlete: one who has real runs stays, and stops being a demo athlete.
+  const own = realOwners(await tx.objectStore('runs').getAll());
+  let a = await tx.objectStore('athletes').openCursor();
+  while (a) {
+    if (a.value.isDemo) {
+      if (own.has(a.value.id)) await a.update({ ...a.value, isDemo: false, updatedAt: Date.now() });
+      else await a.delete();
+    }
+    a = await a.continue();
+  }
+  for (const store of ['runs', 'prs'] as const) {
     let c = await tx.objectStore(store).openCursor();
     while (c) {
       if ((c.value as { isDemo?: boolean }).isDemo) await c.delete();

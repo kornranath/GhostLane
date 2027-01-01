@@ -5,6 +5,10 @@ async function loadDemo(page: Page) {
   await page.goto('/');
   await page.getByTestId('load-demo').click();
   await expect(page.getByTestId('result-time-0')).toBeVisible();
+  // The demo opens playing: stop it and go back to the first frame.
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await page.getByLabel('Scrub frames').fill('0');
+  await expect(page.getByTestId('frame-label')).toContainText('frame 1/616');
 }
 const frameLabel = (page: Page) => page.getByTestId('frame-label');
 const openSquad = (page: Page) => page.getByRole('button', { name: 'Squad' }).first().click();

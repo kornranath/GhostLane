@@ -157,6 +157,9 @@ therefore copies the current video frame to a canvas (`grab()`, WebCodecs VideoF
   ghost level with the runner runs through their torso. Only the line across the lane follows the painted lane.
 - The ghost figure is turned by the camera: forward is one metre along the lane as seen (`LaneMark.forward`), shoulder and hip
   width lie across it. Never draw it facing a fixed screen direction: from the blocks to the finish the lane turns by ~20°.
+- The finished demo opens playing with the stage following the runner and ghosts (render/followView.ts). The followed view is
+  worked out inside VideoStage's draw for the frame shown, never from React state. Zooming or panning ends it. Playwright helpers
+  pause and rewind after loading the demo.
 - Ghosts and live gaps use `steadyCurve` (engine/ghost.ts): a tracked record's distances carry box noise, and a ghost
   that follows them surges between 7 and 14 m/s. Records, splits and results keep the measured curve.
 - Things that come and go fade: the mark hands over to the edge arrow (`leaving`), the ghost at the ends of the

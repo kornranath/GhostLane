@@ -29,6 +29,8 @@ import { regridDraft } from './state/regrid';
 import { trackFitsClip } from './storage/trackCache';
 import { isFragmentedMp4 } from './sources/mp4Pts';
 import { ensureDemoDraft, seedDemoData } from './state/demo';
+import { laneMarkAt } from './render/groundGhost';
+import type { Followed } from './render/followView';
 import { useSquad } from './state/useSquad';
 import { VideoStage, type StageOverlay } from './components/VideoStage';
 import { Transport } from './components/Transport';
@@ -73,6 +75,9 @@ export default function App() {
   const [ghostChoices, setGhostChoices] = useState<string[]>(['auto']);
   const [targetText, setTargetText] = useState('');
   const [ghostsOn, setGhostsOn] = useState(true);
+  /** The stage stays on the runner and the ghosts (the demo: on the whole picture they are a few pixels tall). */
+  const [following, setFollowing] = useState(false);
+  const autoPlay = useRef(false);
   const [figure, setFigure] = useState(true);
   // Official times start at the gun: that is what people type as a target.
   const [targetOfficial, setTargetOfficial] = useState(true);
@@ -119,6 +124,7 @@ export default function App() {
     setPlaying(false);
     setSeeding(false);
     setEditing(false);
+    setFollowing(false);
     setTrackError(null);
     if (abortRef.current) abortRef.current.aborted = true;
     abortRef.current = null;
@@ -182,6 +188,11 @@ export default function App() {
     el.addEventListener('pause', sync);
     el.addEventListener('play', sync);
     el.addEventListener('ended', sync);
+    if (autoPlay.current) {
+      autoPlay.current = false;
+      source.play(1);
+      setPlaying(source.isPlaying());
+    }
     return () => {
       off();
       el.removeEventListener('pause', sync);
@@ -237,6 +248,11 @@ export default function App() {
         const d = await ensureDemoDraft(variant, fps, await getDraft(s.fingerprint.id));
         replaceSource(s, d);
         setTab(variant === 'tripod60' ? 'results' : 'analyse');
+        // The finished demo opens on a race: playing, close enough to see. Not for those who asked for less motion.
+        if (variant === 'tripod60') {
+          setFollowing(true);
+          autoPlay.current = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        }
       } finally {
         setLoading(null);
       }
@@ -749,6 +765,15 @@ export default function App() {
   const editingLines = tab === 'ghosts' || placing !== null || (tab === 'analyse' && !!pan && !activeTrack);
   // On a panning clip a tapped line is only right on its own frame; elsewhere the solved camera places it.
   const NOWHERE = { x: NaN, y: NaN };
+  /** Where the runner and the ghosts stand on this frame, for the stage to stay on. */
+  const followedAt = (videoT: number, camera: typeof solved, tReal: number | null, lines: StageOverlay['paceLines']): Followed[] => {
+    if (!setup || !activeResult || tReal === null) return [];
+    const who = [{ distanceM: runnerDistanceAt(activeResult, setup, Math.max(0, tReal)), heightM: lines[0]?.heightM ?? 1.75 }, ...lines.filter((l) => l.opacity > 0)];
+    return who.flatMap(({ distanceM, heightM }) => {
+      const at = geometry ? geometry.at(distanceM) : camera ? laneMarkAt(camera, distanceM, videoT) : null;
+      return at ? [{ x: at.base.x, y: at.base.y, h: heightM * at.pxPerM }] : [];
+    });
+  };
   const overlayAt = (frame: number): StageOverlay => {
     const { videoT, camera, tReal, racing } = momentAt(frame);
     const fade =
@@ -756,7 +781,7 @@ export default function App() {
         ? rangeOpacity(videoT, { from: source.frameTime(measured[0]), to: source.frameTime(measured[measured.length - 1]) }, { start: source.frameTime(activeRunner.startFrame), finish: source.frameTime(activeRunner.finishFrame) }, { from: source.frameTime(0), to: source.frameTime(source.frameCount() - 1) }, 0.3 * slowMo)
         : 1;
     const shownHere = calibration.map((l) => lineShownOn(l, frame, !!pan && !still, activeRunner?.startFrame ?? null, playing));
-    return {
+    const drawn: StageOverlay = {
     geometry,
     paceLines:
       ghostsOn && (geometry || camera)
@@ -807,6 +832,9 @@ export default function App() {
     seedMark: tab === 'analyse' && activeRunner?.seed && !activeTrack && !seeding && activeRunner.seed.frame === frame ? activeRunner.seed : null,
     seeding,
     };
+    // Not while marking, placing lines or picking the runner: those need the whole picture to stay put.
+    drawn.follow = following && tab !== 'analyse' && !placing && !seeding ? followedAt(videoT, camera, tReal, drawn.paceLines) : null;
+    return drawn;
   };
   const overlay = overlayAt(frame);
 
@@ -993,6 +1021,7 @@ export default function App() {
                 onPlace={onPlace}
                 onSeed={onSeed}
                 onTorso={onTorso}
+                onOwnView={() => setFollowing(false)}
               >
                 {hud && (
                   <>
@@ -1107,7 +1136,8 @@ export default function App() {
                   draft={draft}
                   fileFps={source.fileFps}
                   timingMode={source.timingMode}
-                  athletes={squad.athletes}
+                  // The demo's made-up athletes belong to the demo: a real run filed under one is lost with it.
+                  athletes={source.kind === 'synthetic' ? squad.athletes : squad.athletes.filter((a) => !a.isDemo || draft.runners.some((r) => r.athleteId === a.id))}
                   activeRunner={active}
                   setActiveRunner={setActive}
                   updateDraft={updateDraft}

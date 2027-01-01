@@ -3,7 +3,7 @@
 
 import type { AnalysisDraft, Athlete, Run } from '../types';
 import { SCHEMA_VERSION } from '../types';
-import { approvePR, putAthlete, putRun, saveDraft } from '../storage/db';
+import { approvePR, listAthletes, putAthlete, putRun, saveDraft } from '../storage/db';
 import { curveFromModel, modelTimeAtDistance } from '../engine/sprintModel';
 import { SyntheticScene, demoFingerprint, makeSyntheticConfig, type SyntheticFps, type SyntheticVariantId } from '../sources/syntheticScene';
 
@@ -22,8 +22,10 @@ const DEMO_PRS = [
 export const demoAthleteIdForRunnerKey = (key: string) => `demo-athlete-${key}`;
 
 export async function seedDemoData(): Promise<void> {
-  for (const a of DEMO_ATHLETES) await putAthlete({ ...a, updatedAt: Date.now() });
-  for (const p of DEMO_PRS) {
+  // One who was kept for their real runs is left as they are: no demo name, flag or PR over them.
+  const kept = new Set((await listAthletes()).filter((a) => !a.isDemo).map((a) => a.id));
+  for (const a of DEMO_ATHLETES) if (!kept.has(a.id)) await putAthlete({ ...a, updatedAt: Date.now() });
+  for (const p of DEMO_PRS.filter((q) => !kept.has(q.athleteId))) {
     const T = modelTimeAtDistance(p.model, 'blocks', 60);
     const run: Run = {
       id: `demo-run-${p.athleteId}`,

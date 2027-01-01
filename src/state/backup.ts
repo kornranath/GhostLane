@@ -19,15 +19,19 @@ export interface Backup extends SquadData {
 
 const round = (x: number) => Math.round(x * 1e4) / 1e4;
 
+/** Athletes with runs of their own. A demo athlete among them (older versions offered them on real videos) is kept. */
+export const realOwners = (runs: readonly { athleteId: string; isDemo?: boolean }[]) => new Set(runs.filter((r) => !r.isDemo).map((r) => r.athleteId));
+
 /** @param athleteId  only this athlete */
 export function makeBackup(data: SquadData, athleteId?: string): Backup {
   const mine = (id: string) => athleteId === undefined || id === athleteId;
+  const own = realOwners(data.runs);
   return {
     app: 'ghostlane',
     kind: 'squad-backup',
     version: 1,
     exportedAt: Date.now(),
-    athletes: data.athletes.filter((a) => mine(a.id) && !a.isDemo),
+    athletes: data.athletes.filter((a) => mine(a.id) && (!a.isDemo || own.has(a.id))).map((a) => ({ ...a, isDemo: undefined })),
     // A tenth of a millimetre is plenty, and the file is a third of the size.
     runs: data.runs.filter((r) => mine(r.athleteId) && !r.isDemo).map((r) => ({ ...r, curve: r.curve.map((p) => ({ t: round(p.t), d: round(p.d), v: round(p.v) })) })),
     prs: data.prs.filter((p) => mine(p.athleteId) && !p.isDemo),
